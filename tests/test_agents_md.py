@@ -47,6 +47,7 @@ class AgentsMdTests(unittest.TestCase):
             with open_agent_runtime(home, workspace=ws, llm=llm) as bundle:
                 zone_a_epoch1 = bundle.runtime.mmu.zone_a
                 self.assertIn('<agent_instructions source="builtin_default"', zone_a_epoch1)
+                self.assertIn("Core Epistemology & Execution", zone_a_epoch1)
                 self.assertIn("Progressive Tool Discovery", zone_a_epoch1)
                 self.assertIn('<workspace_agents path="AGENTS.md"', zone_a_epoch1)
                 self.assertIn("Run unit tests before merge.", zone_a_epoch1)
