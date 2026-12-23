@@ -18,6 +18,7 @@ from evi_adapters.runtime import default_extensions
 
 from evi_agent import __version__
 from evi_agent.advisory import build_advisory_tools
+from evi_agent.agents_md import build_agents_zone_a_blocks, inspect_agents_context
 from evi_agent.disclosure import DisclosureRegistry, tokenize_query
 from evi_agent.files import build_file_tools
 from evi_agent.harnesses import (
@@ -86,6 +87,12 @@ def _wrap_self_inspect(
             "version": __version__,
             "workspace": str(workspace_scope.root),
             "workspace_exists": workspace_scope.root.is_dir(),
+            "agents_md": inspect_agents_context(
+                rt.config.home,
+                workspace_scope,
+                zone_a=rt.mmu.zone_a,
+                scrubber=rt.scrubber,
+            ),
             "tool_search": (
                 "Always-on progressive disclosure tool. Revealed tools stay active for all remaining steps "
                 "of the current turn and expire on the next user message."
@@ -149,7 +156,18 @@ def build_agent_extensions(
         else t
         for t in base.tools
     )
-    merged = replace(base, tools=(*base_tools, *registry.build_extensions()))
+    prev_extra_zone_a = base.extra_zone_a
+
+    def _agent_extra_zone_a(rt: KernelRuntime) -> tuple[str, ...]:
+        inherited = prev_extra_zone_a(rt) if prev_extra_zone_a is not None else ()
+        own = build_agents_zone_a_blocks(rt.config.home, workspace_scope, scrubber=rt.scrubber)
+        return (*inherited, *own)
+
+    merged = replace(
+        base,
+        tools=(*base_tools, *registry.build_extensions()),
+        extra_zone_a=_agent_extra_zone_a,
+    )
     return merged, registry
 
 
@@ -276,6 +294,7 @@ def offline_tool_catalog(
         "workspace_exists": ws_root.is_dir(),
         "owner_mode": owner,
         "bwrap": {"available": bwrap_ok, "detail": bwrap_detail},
+        "agents_md": inspect_agents_context(resolved_home, scope),
         "always_on": ["tool_search"],
         "deferred_tools": deferred_rows,
         "skills": skills_rows,

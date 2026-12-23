@@ -32,6 +32,7 @@ from evi_adapters.telegram import TelegramError, TelegramPoller
 from evi_adapters.ui_http import DEFAULT_UI_PORT, serve_ui
 
 from evi_agent import __version__
+from evi_agent.agents_md import seed_identity_agents_md
 from evi_agent.runtime import offline_tool_catalog, open_agent_runtime
 from evi_agent.workspace import resolve_workspace
 
@@ -151,11 +152,26 @@ def _format_catalog_text(cat: dict[str, Any]) -> str:
         f"Owner mode: {cat['owner_mode']}",
         f"bwrap:      {'available' if cat['bwrap']['available'] else 'unavailable'} ({cat['bwrap']['detail']})",
         "",
+        "AGENTS.md instructions (loaded into Zone A on epoch boot/rotate):",
+    ]
+    agents_info = cat.get("agents_md") or {}
+    for label, key in (("node", "node"), ("workspace", "workspace")):
+        layer = agents_info.get(key) or {}
+        st = layer.get("status", "missing")
+        path_str = layer.get("path", "")
+        meta = f"{layer.get('bytes', 0)} B"
+        if layer.get("truncated"):
+            meta += ", truncated"
+        if layer.get("error"):
+            meta += f", error={layer['error']}"
+        lines.append(f"  - {label}: {st} ({path_str}; {meta})")
+    lines.extend([
+        "",
         "Always-on agent extension:",
         "  - tool_search(query, limit?) -> progressively reveals matching permitted tools for the current turn",
         "",
         "Deferred native tools (hidden until matched by tool_search):",
-    ]
+    ])
     for row in cat["deferred_tools"]:
         status = "permitted" if row["permitted"] else f"denied: {row['reason']}"
         egress = " [egress-guarded]" if row["egress"] else ""
@@ -275,9 +291,12 @@ def run_init_cli(
     # Validate non-overlap before touching disk.
     ws_preview = resolve_workspace(workspace, evi_home=resolved_home, create=False)
     report = init_evi_home(resolved_home, profile=profile, node_name=name)
+    agents_path, agents_created = seed_identity_agents_md(report.home)
     ws_root = resolve_workspace(ws_preview, evi_home=report.home, create=True)
     stdout.write(f"Initialized EVI_HOME:  {report.home}\n")
     stdout.write(f"Initialized workspace: {ws_root}\n")
+    if agents_created:
+        stdout.write(f"Initialized AGENTS.md: {agents_path}\n")
     if report.created_files:
         stdout.write(f"Created {len(report.created_files)} file(s).\n")
     return 0

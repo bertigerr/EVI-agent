@@ -28,6 +28,11 @@ One persistent `KernelRuntime` owns goals, memory, and final decisions (never a 
    - Searchable via `tool_search` as `advisor`, `adviser`, `/advisor`, `/adviser`, `cross_check`, and `/cross-check`.
    - Backed by the same native CLI runner, requesting a fresh read-only review with explicitly selected, operator-approved profiles and independent comparison across >=2 distinct approved profiles with no shared dialogue.
 
+6. **Layered `AGENTS.md` operating instructions (Zone A, KV-cache safe)**
+   - **Node layer (`$EVI_HOME/identity/AGENTS.md`):** operator-owned operating contract next to `SOUL.md` and `USER.md`. Seeded by `evi-agent init` from `examples/AGENTS.example.md` (never overwrites existing edits); uses the built-in default when absent, or disables injection when explicitly empty. Supported by `evi reflect` diff staging/approval.
+   - **Workspace layer (`<workspace>/AGENTS.md`):** optional project-specific rules read safely (no symlinks, regular UTF-8 only, 32,000-byte boundary truncation, scrubbed via `SecretScrubber`) and explicitly framed so it can never override Core Constitution, security boundaries, egress guards, or approval gates.
+   - Injected into Core's frozen Zone A at epoch boot/rotation via `KernelExtensions.extra_zone_a`, keeping KV-cache prefixes intact; `self_inspect` and `evi-agent tools` report load status and whether on-disk edits are pending `/rotate`.
+
 ## Installation (Local EVI Core)
 
 EVI-agent depends only on Python 3.12+ stdlib and a local `evi-core` checkout. Run from `EVI-agent/` with `EVI-core/` as a sibling directory. The supplied uv source pins Core to this local checkout. Do not fetch a similarly named package from PyPI.
