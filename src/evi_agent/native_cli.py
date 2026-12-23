@@ -627,9 +627,9 @@ def _reject_hidden_file_refs(args: Mapping[str, Any], tool_name: str) -> None:
 
 
 def _neutralize_positional_prompt(prompt: str) -> str:
-    """Prevent option (`-...`) and `@file` (`@...`) injection in positional CLI prompt arguments."""
+    """Prevent option (`-...`), `@file` (`@...`), and slash-command (`/...`) injection in positional prompts."""
     stripped = prompt.lstrip()
-    if stripped.startswith(("@", "-")):
+    if stripped.startswith(("@", "-", "/")):
         return f"Prompt:\n{prompt}"
     return prompt
 
@@ -649,8 +649,8 @@ def _validate_native_argv(cli: str, argv: list[str], *, uses_stdin_prompt: bool)
         positional = argv[sep_idx + 1 :]
         if len(positional) != 1:
             raise ValueError(f"Expected exactly one prompt after {separator!r} for {cli}")
-        if positional[0].lstrip().startswith(("@", "-")):
-            raise ValueError(f"Positional prompt for {cli} failed option/@file injection guard")
+        if positional[0].lstrip().startswith(("@", "-", "/")):
+            raise ValueError(f"Positional prompt for {cli} failed option/@file/slash injection guard")
 
     for idx, tok in enumerate(option_tokens):
         if tok in _FORBIDDEN_BYPASS_TOKENS:
@@ -835,12 +835,19 @@ def build_native_argv(
         return argv, None
 
     if cli == "agy":
+        # Note: agy disables `--mode plan` when `--disable-slash-commands` is passed;
+        # leading `/` slash-command expansion is prevented by `_neutralize_positional_prompt`.
         mode_val = "plan" if access == "read_only" else "accept-edits"
+        agy_prompt = (
+            "Headless read-only mode: use built-in file read/search tools only; never invoke Bash/shell commands.\n\n"
+            + safe_prompt
+            if access == "read_only" and not continuing
+            else safe_prompt
+        )
         argv = [
             exe,
             "--output-format",
             "json",
-            "--disable-slash-commands",
             "--no-server",
             "--mode",
             mode_val,
@@ -855,7 +862,7 @@ def build_native_argv(
         if continuing:
             assert native_session_id is not None
             argv.extend(["--conversation", native_session_id])
-        argv.extend(["--print", safe_prompt])
+        argv.extend(["--print", agy_prompt])
         _validate_native_argv(cli, argv, uses_stdin_prompt=False)
         return argv, None
 
@@ -974,6 +981,27 @@ def _bounded_read(stream: Any, limit: int, out_box: list[str]) -> None:
     out_box.append("".join(chunks))
 
 
+def _extract_denied_actions(stdout_text: str) -> str:
+    raw = stdout_text.strip()
+    if not raw.startswith("{"):
+        return ""
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    denied = obj.get("denied_actions")
+    if not isinstance(denied, list) or not denied:
+        return ""
+    names = [
+        str(d.get("display_name") or d.get("action") or "").strip()
+        for d in denied
+        if isinstance(d, dict) and (d.get("display_name") or d.get("action"))
+    ]
+    return f"Headless CLI denied tool action(s): {', '.join(names)}" if names else ""
+
+
 @dataclass(frozen=True, slots=True)
 class NativeRunOutcome:
     """Bounded, scrubbed outcome from a single native CLI subprocess execution."""
@@ -985,6 +1013,7 @@ class NativeRunOutcome:
     native_session_id: str
     elapsed_ms: int
     truncated: bool = False
+    warnings: str = ""
 
 
 def run_native_subprocess(
@@ -1105,16 +1134,21 @@ def run_native_subprocess(
         scrubbed_err = scrubbed_err[:4000] + "\n[stderr truncated]"
 
     if exit_code == 0 and not scrubbed_out:
-        return NativeRunOutcome("failed", 0, "", scrubbed_err or "No response from CLI", "", elapsed_ms)
+        denied_note = _extract_denied_actions(raw_out)
+        fail_msg = scrubbed_err or denied_note or "No response from CLI"
+        if denied_note and scrubbed_err and denied_note not in scrubbed_err:
+            fail_msg = f"{denied_note}; {scrubbed_err}"
+        return NativeRunOutcome("failed", 0, "", fail_msg, "", elapsed_ms)
     if exit_code == 0:
         return NativeRunOutcome(
             "completed",
             0,
             scrubbed_out,
-            scrubbed_err,
+            "",
             found_sid,
             elapsed_ms,
             truncated=out_truncated,
+            warnings=scrubbed_err,
         )
     err_msg = scrubbed_err or scrubbed_out or f"Native CLI exited with code {exit_code}"
     return NativeRunOutcome(
@@ -1175,6 +1209,7 @@ class NativeJobRecord:
     truncated: bool = False
     output: str = ""
     error: str = ""
+    warnings: str = ""
     resumable: bool = False
     continuation_note: str = ""
     elapsed_ms: int = 0
@@ -1631,7 +1666,7 @@ class NativeSessionManager:
                 if job:
                     job.state = _outcome_state(outcome.status)
                     job.exit_code = outcome.exit_code
-                    job.output, job.error = outcome.output, outcome.error
+                    job.output, job.error, job.warnings = outcome.output, outcome.error, outcome.warnings
                     job.truncated = outcome.truncated
                     job.resumable = session.resumable
                     job.continuation_note = session.continuation_note
@@ -1662,12 +1697,15 @@ class NativeSessionManager:
                     "control": "Use native_cli_ctl(action='status'|'result'|'cancel', job_id=...) to monitor or stop.",
                 }
         outcome = execute()
-        return {
+        res: dict[str, Any] = {
             **common, "status": outcome.status, "exit_code": outcome.exit_code, "elapsed_ms": outcome.elapsed_ms,
             "resumable": session.resumable, "continuation_note": session.continuation_note,
             "continued": bool(existing), "turns": session.turns, "truncated": outcome.truncated,
             "output": outcome.output, "error": outcome.error,
         }
+        if outcome.warnings:
+            res["warnings"] = outcome.warnings
+        return res
 
     def wait_job(self, job_id: str, *, timeout: float = 10.0) -> bool:
         """Wait for an async job thread to finish (helper for deterministic tests and shutdown)."""
@@ -1703,6 +1741,8 @@ class NativeSessionManager:
                 data["truncated"] = job.truncated
                 data["output"] = job.output
                 data["error"] = job.error
+                if job.warnings:
+                    data["warnings"] = job.warnings
                 return data
             # cancel
             job.cancel_event.set()
@@ -1751,7 +1791,7 @@ def bounded_result(payload: dict[str, Any]) -> str:
     while len(text) > TOOL_RESULT_LIMIT:
         size, idx, key = max(
             (len(row.get(k, "")), i, k)
-            for i, row in enumerate(rows) for k in ("response", "error", "output")
+            for i, row in enumerate(rows) for k in ("response", "error", "output", "warnings")
         )
         if not size:
             for field in ("sessions", "jobs", "profiles"):

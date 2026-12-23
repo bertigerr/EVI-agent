@@ -820,6 +820,80 @@ targets = ["workspace"]
                     p_calls[1]["argv"][p_calls[1]["argv"].index("--session-dir") + 1],
                 )
 
+    def test_agy_plan_mode_omits_disable_slash_commands_and_clean_stderr_goes_to_warnings(self) -> None:
+        with make_tempdir() as tmp:
+            base = Path(tmp)
+            home, ws = init_temp_env(base)
+            prof_agy = NativeProfileConfig(
+                name="agy_ro",
+                cli="agy",
+                enabled=True,
+                executable="agy",
+                model="gemini-4-carbon-medium",
+                access="read_only",
+            )
+            argv, stdin_text = build_native_argv(
+                prof_agy,
+                prompt="/help inspect file",
+                target_dir=ws,
+                access="read_only",
+                timeout_sec=30,
+                ephemeral=True,
+            )
+            self.assertIsNone(stdin_text)
+            self.assertNotIn("--disable-slash-commands", argv)
+            self.assertIn("--mode", argv)
+            self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+            prompt_arg = argv[argv.index("--print") + 1]
+            self.assertFalse(prompt_arg.lstrip().startswith(("/", "@", "-")))
+            self.assertIn("built-in file read/search tools only", prompt_arg)
+
+            # Clean exit_code=0 with progress stderr must keep error="" and scrub into warnings.
+            fake_ok_stderr = _create_fake_native_cli(
+                base / "fake_ok_stderr.py",
+                mode="echo",
+                stderr_text="Working... token ghp_ShouldBeScrubbedFromWarnings1234",
+            )
+            fake_agy_denied = base / "fake_agy_denied.py"
+            fake_agy_denied.write_text(
+                f"#!{sys.executable}\n"
+                "import json\n"
+                "print(json.dumps({'conversation_id':'conv_1234','status':'SUCCESS','response':'',"
+                "'denied_actions':[{'action':'command','display_name':'Bash'}]}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_agy_denied, stat.S_IRWXU)
+            _write_agent_toml(
+                home,
+                f"""
+[native_cli]
+enabled = true
+
+[native_cli.profiles.omp_warn]
+cli = "omp"
+enabled = true
+executable = "{fake_ok_stderr}"
+access = "read_only"
+
+[native_cli.profiles.agy_denied]
+cli = "agy"
+enabled = true
+executable = "{fake_agy_denied}"
+access = "read_only"
+""",
+            )
+            with open_agent_runtime(home, workspace=ws, llm=ScriptedLLM([]), owner="service") as bundle:
+                res_ok = bundle.native_sessions.run_session(bundle.runtime, profile_name="omp_warn", prompt="hi")
+                self.assertEqual(res_ok["status"], "completed")
+                self.assertEqual(res_ok["error"], "")
+                self.assertIn("Working...", res_ok["warnings"])
+                self.assertNotIn("ghp_ShouldBeScrubbedFromWarnings1234", res_ok["warnings"])
+                self.assertIn("***REDACTED***", res_ok["warnings"])
+
+                res_denied = bundle.native_sessions.run_session(bundle.runtime, profile_name="agy_denied", prompt="hi")
+                self.assertEqual(res_denied["status"], "failed")
+                self.assertIn("Bash", res_denied["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

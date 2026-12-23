@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self
 
 from evi.config import KernelConfig, resolve_evi_home
-from evi.daemon import KernelExtensions, KernelRuntime
+from evi.daemon import KernelExtensions, KernelRuntime, ToolExtension
 from evi.decision import DecisionBackend
 from evi.model import LLMClient
 from evi.sandbox import probe_bwrap_namespaces
 from evi_adapters.capabilities import list_installed_skills
 from evi_adapters.runtime import default_extensions
 
+from evi_agent import __version__
 from evi_agent.advisory import build_advisory_tools
 from evi_agent.disclosure import DisclosureRegistry, tokenize_query
 from evi_agent.files import build_file_tools
@@ -53,6 +55,77 @@ class AgentRuntimeBundle:
             self.runtime.close()
 
 
+def _wrap_self_inspect(
+    ext: ToolExtension,
+    *,
+    workspace_scope: WorkspaceScope,
+    registry: DisclosureRegistry,
+    manager: NativeSessionManager,
+) -> ToolExtension:
+    """Enrich Core's self_inspect output with live EVI-agent capabilities so one check suffices."""
+
+    def _agent_self_inspect(rt: KernelRuntime, args: dict[str, Any]) -> str:
+        raw = ext.handler(rt, args)
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+        if not isinstance(payload, dict):
+            return raw
+        status = manager.inspect_status(rt.config, owner=rt.owner)
+        advisor_ready = [
+            p["name"] for p in status.get("profiles", [])
+            if p.get("runnable") and p.get("allow_advisor")
+        ]
+        by_category: dict[str, list[str]] = {}
+        for tool in registry.deferred_tools:
+            permitted, _ = tool.permitted_fn(rt)
+            if permitted:
+                by_category.setdefault(tool.category, []).append(tool.name)
+        payload["agent_layer"] = {
+            "version": __version__,
+            "workspace": str(workspace_scope.root),
+            "workspace_exists": workspace_scope.root.is_dir(),
+            "tool_search": (
+                "Always-on progressive disclosure tool. Revealed tools stay active for all remaining steps "
+                "of the current turn and expire on the next user message."
+            ),
+            "permitted_deferred_tools": by_category,
+            "native_cli": {
+                "enabled": status.get("enabled", False),
+                "configured": status.get("configured", False),
+                "config_error": status.get("config_error", ""),
+                "can_run_sync": status.get("can_run_sync", False),
+                "can_run_async": status.get("can_run_async", False),
+                "profiles": [
+                    {
+                        "name": p["name"],
+                        "cli": p["cli"],
+                        "model": p["model"],
+                        "reasoning_effort": p["reasoning_effort"],
+                        "access": p["access"],
+                        "allow_advisor": p["allow_advisor"],
+                        "runnable": p["runnable"],
+                        "auth_status": p["auth_status"],
+                    }
+                    for p in status.get("profiles", [])
+                ],
+                "active_jobs": len(status.get("jobs", [])),
+                "active_sessions": len(status.get("sessions", [])),
+                "host_risk_note": status.get("host_risk_note", ""),
+            },
+            "advisor_available": bool(advisor_ready),
+            "cross_check_available": len({
+                (p["cli"], p.get("provider", ""), p["model"])
+                for p in status.get("profiles", [])
+                if p.get("runnable") and p.get("allow_advisor")
+            }) >= 2,
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    return replace(ext, handler=_agent_self_inspect)
+
+
 def build_agent_extensions(
     workspace_scope: WorkspaceScope,
     *,
@@ -70,7 +143,13 @@ def build_agent_extensions(
     )
     registry = DisclosureRegistry(deferred)
     base = default_extensions(decision_backend=decision_backend)
-    merged = replace(base, tools=(*base.tools, *registry.build_extensions()))
+    base_tools = tuple(
+        _wrap_self_inspect(t, workspace_scope=workspace_scope, registry=registry, manager=manager)
+        if t.name == "self_inspect"
+        else t
+        for t in base.tools
+    )
+    merged = replace(base, tools=(*base_tools, *registry.build_extensions()))
     return merged, registry
 
 
@@ -84,6 +163,7 @@ def open_agent_runtime(
     decision_backend: DecisionBackend | None = None,
     create_workspace: bool = True,
     profile: str | None = None,
+    max_tool_steps: int = 16,
 ) -> AgentRuntimeBundle:
     """Open a KernelRuntime wired with Core's stock extensions plus EVI-agent progressive disclosure."""
     resolved_home = resolve_evi_home(home, profile=profile if home is None else None)
@@ -102,6 +182,7 @@ def open_agent_runtime(
         verbose=verbose,
         extensions=extensions,
     )
+    rt.max_tool_steps = max(1, int(max_tool_steps))
     return AgentRuntimeBundle(
         runtime=rt,
         workspace=scope,

@@ -360,6 +360,86 @@ class ProgressiveDisclosureTests(unittest.TestCase):
                 self.assertTrue(by_id["r_revoked"].is_error)
                 self.assertIn("symlink", by_id["r_revoked"].output.lower())
 
+    def test_exact_tool_and_slash_alias_queries_are_never_dropped_and_self_inspect_includes_agent_layer(self) -> None:
+        with make_tempdir() as tmp:
+            base = Path(tmp)
+            home, ws = init_temp_env(base)
+            agent_toml = home / "agent.toml"
+            agent_toml.write_text(
+                """
+[native_cli]
+enabled = true
+allow_workspace = true
+
+[native_cli.profiles.omp_ro]
+cli = "omp"
+enabled = true
+executable = "/bin/echo"
+model = "m-omp"
+access = "read_only"
+allow_advisor = true
+
+[native_cli.profiles.codex_ro]
+cli = "codex"
+enabled = true
+executable = "/bin/echo"
+model = "m-codex"
+access = "read_only"
+allow_advisor = true
+""".strip() + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(agent_toml, 0o600)
+
+            llm = ScriptedLLM([
+                LLMResponse(
+                    text="",
+                    tool_calls=(
+                        ToolCall("si", "self_inspect", {"topic": "overview"}),
+                        ToolCall("q_slash", "tool_search", {"query": "/advisor /cross-check"}),
+                        ToolCall("q_mixed", "tool_search", {"query": "advisor workspace_shell"}),
+                    ),
+                    usage=make_usage(),
+                ),
+                LLMResponse(
+                    text="",
+                    tool_calls=(
+                        ToolCall("q_repeat", "tool_search", {"query": "cross_check"}),
+                    ),
+                    usage=make_usage(),
+                ),
+                LLMResponse(text="Done.", tool_calls=(), usage=make_usage()),
+            ])
+
+            with open_agent_runtime(home, workspace=ws, llm=llm, owner="service") as bundle:
+                self.assertEqual(bundle.runtime.max_tool_steps, 16)
+                turn = bundle.runtime.handle_user_message("Inspect capabilities")
+                self.assertEqual(turn.status, "completed")
+                by_id = {
+                    tr.call_id: tr
+                    for msg in bundle.runtime.mmu.zone_c
+                    if msg.role == "tool"
+                    for tr in msg.tool_results
+                }
+                si_data = json.loads(by_id["si"].output)
+                self.assertIn("agent_layer", si_data)
+                self.assertTrue(si_data["agent_layer"]["advisor_available"])
+                self.assertTrue(si_data["agent_layer"]["cross_check_available"])
+                self.assertEqual(len(si_data["agent_layer"]["native_cli"]["profiles"]), 2)
+
+                slash_res = json.loads(by_id["q_slash"].output)
+                self.assertIn("advisor", slash_res["revealed"])
+                self.assertIn("cross_check", slash_res["revealed"])
+                self.assertIn("all remaining steps", slash_res["next_step"])
+
+                mixed_res = json.loads(by_id["q_mixed"].output)
+                self.assertIn("advisor", mixed_res["revealed"])
+                self.assertEqual(mixed_res["revealed"][0], "advisor")
+                self.assertIn("workspace_shell", [u["name"] for u in mixed_res["unavailable"]])
+
+                repeat_res = json.loads(by_id["q_repeat"].output)
+                self.assertIn("already revealed", repeat_res["next_step"])
+
 
 if __name__ == "__main__":
     unittest.main()

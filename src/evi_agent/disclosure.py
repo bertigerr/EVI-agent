@@ -41,7 +41,8 @@ TOOL_SEARCH_SPEC = ToolSpec(
         "Search deferred capabilities (workspace file tools, attachments, artifacts, "
         "opt-in isolated CLI harnesses, host-trusted native CLI sessions, read-only advisor/cross_check, "
         "and approved mounted skills) by concise English keywords. "
-        "Matching permitted native tools become available on the next step of this turn only. "
+        "Matching permitted native tools remain available for all remaining steps of this turn "
+        "(until the next user message; no need to re-search already revealed tools). "
         "Provide specific keywords; broad/empty queries return nothing."
     ),
     input_schema={
@@ -89,28 +90,38 @@ def _score_candidate(
     category: str,
     summary: str,
     keywords: tuple[str, ...],
-) -> tuple[int, int]:
-    """Return `(matched_token_count, score)` for a query against one candidate."""
+) -> tuple[bool, int, int]:
+    """Return `(is_exact_match, matched_token_count, score)` for a query against one candidate."""
     if not tokens:
-        return 0, 0
+        return False, 0, 0
+    exact = False
     hits = 0
     score = 0
     name_low = name.lower()
+    name_dash = name_low.replace("_", "-")
     name_parts = set(re.split(r"[/_-]+", name_low))
     cat_low = category.lower()
     kw_set = {k.lower() for k in keywords if k.strip()}
+    slash_kw_bare = {k[1:] for k in kw_set if k.startswith("/") and len(k) > 1}
     summary_tokens = set(_TOKEN_RE.findall(summary.lower()))
 
-    if query_norm == name_low or query_norm.replace(" ", "_") == name_low:
+    if query_norm == name_low or query_norm.replace(" ", "_") == name_low or query_norm == name_dash:
+        exact = True
         score += 12
 
     for tok in tokens:
         delta = 0
-        if tok == name_low:
+        if tok == name_low or tok == name_dash or tok.replace("-", "_") == name_low:
+            exact = True
             delta = 10
+        elif tok in slash_kw_bare:
+            exact = True
+            delta = 9
         elif tok in name_parts:
             delta = 6
         elif tok in kw_set:
+            if "_" in tok or "-" in tok:
+                exact = True
             delta = 5
         elif tok == cat_low:
             delta = 4
@@ -121,21 +132,23 @@ def _score_candidate(
         if delta:
             hits += 1
             score += delta
-    return hits, score
+    return exact, hits, score
 
 
 def filter_scored_candidates(
-    scored: list[tuple[int, int, str, Any]],
+    scored: list[tuple[bool, int, int, str, Any]],
     *,
     token_count: int,
-) -> list[tuple[int, int, str, Any]]:
-    """Keep high-precision multi-token matches when a multi-word query hits >=2 tokens."""
+) -> list[tuple[bool, int, int, str, Any]]:
+    """Keep high-precision multi-token matches while never dropping explicitly named exact tool/alias matches."""
     if not scored:
         return []
-    max_hits = max(item[0] for item in scored)
-    min_hits = 2 if (token_count >= 2 and max_hits >= 2) else 1
-    filtered = [item for item in scored if item[0] >= min_hits]
-    filtered.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    non_exact_hits = [item[1] for item in scored if not item[0]]
+    max_non_exact = max(non_exact_hits) if non_exact_hits else 0
+    max_hits = max(item[1] for item in scored)
+    min_hits = 2 if (token_count >= 2 and max(max_non_exact, max_hits) >= 2) else 1
+    filtered = [item for item in scored if item[0] or item[1] >= min_hits]
+    filtered.sort(key=lambda item: (not item[0], -item[1], -item[2], item[3]))
     return filtered
 
 
@@ -212,7 +225,7 @@ class DisclosureRegistry:
         if not rt.config.mounts or not tokens:
             return [], []
         installed = list_installed_skills(rt.config, bwrap_ok=self._bwrap_ok())
-        runnable_scored: list[tuple[int, str, dict[str, Any]]] = []
+        runnable_scored: list[tuple[bool, int, int, str, dict[str, Any]]] = []
         blocked: list[dict[str, Any]] = []
         for sk in installed:
             ref = str(sk["ref"])
@@ -224,7 +237,7 @@ class DisclosureRegistry:
                 str(sk.get("kind") or ""), str(sk.get("mode") or ""),
                 *(str(a.get("name") or "") for a in sk.get("args", ()) if isinstance(a, dict)),
             )
-            hits, score = _score_candidate(
+            exact, hits, score = _score_candidate(
                 query_norm,
                 tokens,
                 name=ref,
@@ -240,6 +253,7 @@ class DisclosureRegistry:
                 continue
             if policy == "allow":
                 runnable_scored.append((
+                    exact,
                     hits,
                     score,
                     ref,
@@ -261,7 +275,7 @@ class DisclosureRegistry:
                 )
                 blocked.append({"ref": ref, "kind": "skill", "reason": reason})
         filtered = filter_scored_candidates(runnable_scored, token_count=len(tokens))
-        return [item[3] for item in filtered[:limit]], blocked[:limit]
+        return [item[4] for item in filtered[:limit]], blocked[:limit]
 
     def search(self, rt: KernelRuntime, query: str, *, limit: int = 6) -> dict[str, Any]:
         """Search deferred tools and approved mounted skills; reveal only matching permitted native tools."""
@@ -283,9 +297,9 @@ class DisclosureRegistry:
             }
 
         query_norm = " ".join(clean_query.lower().split())
-        scored: list[tuple[int, int, str, DeferredTool]] = []
+        scored: list[tuple[bool, int, int, str, DeferredTool]] = []
         for tool in self._tools:
-            hits, score = _score_candidate(
+            exact, hits, score = _score_candidate(
                 query_norm,
                 tokens,
                 name=tool.name,
@@ -294,14 +308,15 @@ class DisclosureRegistry:
                 keywords=self._all_keywords(tool, rt),
             )
             if score > 0:
-                scored.append((hits, score, tool.name, tool))
+                scored.append((exact, hits, score, tool.name, tool))
         ranked = filter_scored_candidates(scored, token_count=len(tokens))
 
+        active_before = self.revealed_for(event_id)
         matches: list[dict[str, Any]] = []
         unavailable: list[dict[str, Any]] = []
-        newly_revealed: list[str] = []
+        matched_names: list[str] = []
 
-        for _hits, _score, _name, tool in ranked:
+        for _exact, _hits, _score, _name, tool in ranked:
             if len(matches) >= bounded_limit:
                 break
             permitted, reason = tool.permitted_fn(rt)
@@ -313,15 +328,16 @@ class DisclosureRegistry:
                         "reason": reason or "Not permitted by current policy",
                     })
                 continue
-            newly_revealed.append(tool.name)
+            matched_names.append(tool.name)
             matches.append({
                 "name": tool.name,
                 "category": tool.category,
                 "summary": tool.summary,
             })
 
-        if event_id is not None and newly_revealed:
-            self._reveal(event_id, newly_revealed)
+        added_now = [n for n in matched_names if n not in active_before]
+        if event_id is not None and matched_names:
+            self._reveal(event_id, matched_names)
 
         skill_matches, skill_blocked = self._search_skills(rt, query_norm, tokens, bounded_limit)
         for item in skill_blocked:
@@ -330,16 +346,22 @@ class DisclosureRegistry:
 
         payload: dict[str, Any] = {
             "query": clean_query,
-            "revealed": newly_revealed if event_id is not None else [],
+            "revealed": matched_names if event_id is not None else [],
             "active_revealed": sorted(self.revealed_for(event_id)),
             "matches": matches,
             "skills": skill_matches,
             "unavailable": unavailable,
         }
-        if newly_revealed:
+        if matched_names and not added_now and event_id is not None:
             payload["next_step"] = (
-                "Revealed native tools are available on the next step of this turn; "
-                "do not call them in the same batch as tool_search."
+                "All matched native tools are already revealed for this turn; "
+                "call them directly without searching again until the next user message."
+            )
+        elif matched_names:
+            payload["next_step"] = (
+                "Revealed native tools remain available for all remaining steps of this turn "
+                "(no need to re-search them until the next user message); "
+                "do not call newly revealed tools in the same batch as tool_search."
             )
         elif skill_matches:
             payload["next_step"] = "Invoke approved mounted skills via Core's skill_run(workbench, skill, args?)."

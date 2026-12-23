@@ -58,7 +58,7 @@ def _format_profile_result(
     target: str,
     outcome: NativeRunOutcome,
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         "profile": prof.name,
         "cli": prof.cli,
         "provider": prof.provider,
@@ -74,6 +74,9 @@ def _format_profile_result(
         "truncated": outcome.truncated,
         "auth_status": AUTH_UNVERIFIED_STATUS,
     }
+    if outcome.warnings:
+        payload["warnings"] = outcome.warnings
+    return payload
 
 
 def build_advisory_tools(
@@ -135,7 +138,9 @@ def build_advisory_tools(
             description=(
                 "Request a bounded, ephemeral, read-only second opinion from one explicitly chosen "
                 "approved model profile in $EVI_HOME/agent.toml on a supplied brief. Never makes "
-                f"implicit calls; EVI synthesizes the final decision. Approved profiles: {prof_desc}."
+                "implicit calls and NEVER silently substitutes another profile if the Pilot asked for "
+                "a profile name not in the approved list (report the missing profile first). "
+                f"EVI synthesizes the final decision. Approved profiles: {prof_desc}."
             ),
             input_schema={
                 "type": "object",
@@ -204,6 +209,7 @@ def build_advisory_tools(
             description=(
                 "Run an independent, bounded, read-only comparison across >=2 explicitly chosen distinct "
                 "approved model profiles on the same supplied brief with no shared dialogue between models. "
+                "NEVER silently substitute a missing profile requested by the Pilot (report it first). "
                 "Returns labeled results and any partial failures so EVI can synthesize. "
                 f"Approved profiles: {prof_desc}."
             ),
