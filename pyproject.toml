@@ -10,6 +10,7 @@ dependencies = [
 
 [project.scripts]
 evi-agent = "evi_agent.cli:main"
+evi-app-agent = "evi_agent.cli:main"
 
 [build-system]
 requires = ["hatchling"]

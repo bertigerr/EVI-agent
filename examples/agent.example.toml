@@ -1,0 +1,101 @@
+# Opt-in host-trusted native CLI configuration for EVI-agent.
+# Place at `$EVI_HOME/agent.toml` (outside the workspace) and chmod 600.
+#
+# SECURITY WARNING:
+# - Disabled by default. Flip `[native_cli].enabled = true` and individual profile
+#   `enabled = true` ONLY when you explicitly trust running these native CLIs on your host.
+# - Working directory (cwd) is NOT a sandbox. Native CLIs run under your OS user account
+#   with network access and (when `trusted_account = true`) your local CLI login under HOME.
+# - Never list a Core `bwrap` or `docker` mounted workbench here; EVI-agent refuses to grant
+#   host trust to any sandboxed mount or any `local` mount not in `security.trusted_local_workers`.
+# - Default access is `"read_only"`. Only opt a profile into `access = "edit"` when you want
+#   scoped file editing without shell/permission-bypass flags.
+
+[native_cli]
+enabled = false
+allow_workspace = true
+max_concurrent_jobs = 2
+max_completed_jobs = 16
+max_sessions = 32
+default_timeout_sec = 120
+max_timeout_sec = 300
+max_output_chars = 16000
+
+# Optional explicitly trusted directories outside EVI_HOME (referred to by key name, never raw path).
+[native_cli.targets]
+# my_repo = "/path/to/trusted/repo"
+
+# --- OMP Neon High (read-only review, advisor, cross_check) ---
+# Runs: omp -p --mode text --no-tools --tools read,grep,glob ... --model google-ai-ultra/gemini-4-neon --thinking high
+[native_cli.profiles.omp_neon_high]
+cli = "omp"
+enabled = false
+executable = "omp"
+model = "google-ai-ultra/gemini-4-neon"
+reasoning_effort = "high"
+access = "read_only"
+trusted_account = true
+targets = ["workspace"]
+allow_advisor = true
+
+# --- Codex: use a trusted Git checkout as the target ---
+[native_cli.profiles.codex_review]
+cli = "codex"
+enabled = false
+executable = "codex"
+model = "gpt-5.4"
+reasoning_effort = "high"
+access = "read_only"
+trusted_account = true
+targets = ["workspace"]
+allow_advisor = true
+
+# --- Claude Code read-only review / second opinion ---
+[native_cli.profiles.claude_review]
+cli = "claude_code"
+enabled = false
+executable = "claude"
+model = "opus"
+reasoning_effort = "high"
+access = "read_only"
+trusted_account = true
+targets = ["workspace"]
+allow_advisor = true
+
+# --- Pi read-only review / second opinion ---
+[native_cli.profiles.pi_review]
+cli = "pi"
+enabled = false
+executable = "pi"
+provider = "openai-codex"
+model = "gpt-5.4"
+reasoning_effort = "high"
+access = "read_only"
+trusted_account = true
+targets = ["workspace"]
+allow_advisor = true
+
+# --- Antigravity CLI (agy) read-only review / second opinion ---
+# Note: agy read-only relies on `--mode plan --sandbox` (no granular --tools flag).
+[native_cli.profiles.agy_review]
+cli = "agy"
+enabled = false
+executable = "agy"
+model = "gemini-2.5-pro"
+reasoning_effort = "high"
+access = "read_only"
+trusted_account = true
+targets = ["workspace"]
+allow_advisor = true
+
+# --- Example: Explicit scoped edit profile (disabled by default; host risk!) ---
+# [native_cli.profiles.omp_neon_edit]
+# cli = "omp"
+# enabled = false
+# executable = "omp"
+# model = "google-ai-ultra/gemini-4-neon"
+# reasoning_effort = "high"
+# access = "edit"
+# trusted_account = true
+# targets = ["workspace"]
+# allow_advisor = false

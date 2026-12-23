@@ -38,8 +38,9 @@ _STOPWORDS = frozenset({
 TOOL_SEARCH_SPEC = ToolSpec(
     name="tool_search",
     description=(
-        "Search deferred local capabilities (workspace file tools, attachments, artifacts, "
-        "opt-in CLI harness sessions, and approved mounted skills) by concise English keywords. "
+        "Search deferred capabilities (workspace file tools, attachments, artifacts, "
+        "opt-in isolated CLI harnesses, host-trusted native CLI sessions, read-only advisor/cross_check, "
+        "and approved mounted skills) by concise English keywords. "
         "Matching permitted native tools become available on the next step of this turn only. "
         "Provide specific keywords; broad/empty queries return nothing."
     ),
@@ -50,7 +51,8 @@ TOOL_SEARCH_SPEC = ToolSpec(
                 "type": "string",
                 "description": (
                     "Specific capability keywords (e.g. 'workspace read', 'edit file', "
-                    "'glob search', 'attachment', 'artifact', 'harness codex', or a skill name)."
+                    "'attachment', 'artifact', 'harness codex', 'native cli omp', "
+                    "'/advisor', '/cross-check', or a skill name)."
                 ),
             },
             "limit": {

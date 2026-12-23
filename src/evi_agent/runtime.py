@@ -15,12 +15,18 @@ from evi.sandbox import probe_bwrap_namespaces
 from evi_adapters.capabilities import list_installed_skills
 from evi_adapters.runtime import default_extensions
 
+from evi_agent.advisory import build_advisory_tools
 from evi_agent.disclosure import DisclosureRegistry, tokenize_query
 from evi_agent.files import build_file_tools
 from evi_agent.harnesses import (
     AUTH_UNVERIFIED_NOTE,
     build_harness_tools,
     discover_harnesses,
+)
+from evi_agent.native_cli import (
+    HOST_RISK_NOTE,
+    NativeSessionManager,
+    build_native_cli_tools,
 )
 from evi_agent.workspace import WorkspaceScope, build_workspace_tools, resolve_workspace
 
@@ -32,6 +38,7 @@ class AgentRuntimeBundle:
     runtime: KernelRuntime
     workspace: WorkspaceScope
     registry: DisclosureRegistry
+    native_sessions: NativeSessionManager
 
     def __enter__(self) -> Self:
         return self
@@ -40,19 +47,26 @@ class AgentRuntimeBundle:
         self.close()
 
     def close(self) -> None:
-        self.runtime.close()
+        try:
+            self.native_sessions.shutdown()
+        finally:
+            self.runtime.close()
 
 
 def build_agent_extensions(
     workspace_scope: WorkspaceScope,
     *,
     decision_backend: DecisionBackend | None = None,
+    native_sessions: NativeSessionManager | None = None,
 ) -> tuple[KernelExtensions, DisclosureRegistry]:
     """Extend Core's `default_extensions()` via `dataclasses.replace` with a fresh per-runtime registry."""
+    manager = native_sessions if native_sessions is not None else NativeSessionManager(workspace_scope)
     deferred = (
         *build_workspace_tools(workspace_scope),
         *build_file_tools(),
         *build_harness_tools(),
+        *build_native_cli_tools(manager),
+        *build_advisory_tools(manager, workspace_scope),
     )
     registry = DisclosureRegistry(deferred)
     base = default_extensions(decision_backend=decision_backend)
@@ -69,12 +83,18 @@ def open_agent_runtime(
     verbose: bool = False,
     decision_backend: DecisionBackend | None = None,
     create_workspace: bool = True,
+    profile: str | None = None,
 ) -> AgentRuntimeBundle:
     """Open a KernelRuntime wired with Core's stock extensions plus EVI-agent progressive disclosure."""
-    resolved_home = resolve_evi_home(home)
+    resolved_home = resolve_evi_home(home, profile=profile if home is None else None)
     ws_root = resolve_workspace(workspace, evi_home=resolved_home, create=create_workspace)
     scope = WorkspaceScope(ws_root)
-    extensions, registry = build_agent_extensions(scope, decision_backend=decision_backend)
+    native_sessions = NativeSessionManager(scope)
+    extensions, registry = build_agent_extensions(
+        scope,
+        decision_backend=decision_backend,
+        native_sessions=native_sessions,
+    )
     rt = KernelRuntime.open(
         resolved_home,
         llm=llm,
@@ -82,7 +102,12 @@ def open_agent_runtime(
         verbose=verbose,
         extensions=extensions,
     )
-    return AgentRuntimeBundle(runtime=rt, workspace=scope, registry=registry)
+    return AgentRuntimeBundle(
+        runtime=rt,
+        workspace=scope,
+        registry=registry,
+        native_sessions=native_sessions,
+    )
 
 
 def offline_tool_catalog(
@@ -91,12 +116,14 @@ def offline_tool_catalog(
     workspace: Path | str | None = None,
     query: str = "",
     owner: str = "service",
+    profile: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect always-on tools, deferred native tools, mounted skills, and harnesses completely offline."""
-    resolved_home = resolve_evi_home(home)
+    """Inspect always-on tools, deferred native tools, mounted skills, harnesses, and native CLI profiles offline."""
+    resolved_home = resolve_evi_home(home, profile=profile if home is None else None)
     ws_root = resolve_workspace(workspace, evi_home=resolved_home, create=False)
     scope = WorkspaceScope(ws_root)
-    _, registry = build_agent_extensions(scope)
+    native_sessions = NativeSessionManager(scope)
+    _, registry = build_agent_extensions(scope, native_sessions=native_sessions)
 
     cfg_path = resolved_home / "kernel.toml"
     initialized = cfg_path.is_file()
@@ -141,6 +168,25 @@ def offline_tool_catalog(
             })
 
     harnesses_rows = [h.to_dict() for h in discover_harnesses(cfg)] if cfg is not None else []
+    native_cli_status = (
+        native_sessions.inspect_status(cfg, owner=owner)
+        if cfg is not None
+        else {
+            "config_path": str(resolved_home / "agent.toml"),
+            "configured": (resolved_home / "agent.toml").exists(),
+            "enabled": False,
+            "config_error": "",
+            "can_run_sync": False,
+            "can_run_async": False,
+            "host_risk_note": HOST_RISK_NOTE,
+            "auth_note": AUTH_UNVERIFIED_NOTE,
+            "profiles": [],
+            "runnable_profiles": [],
+            "jobs": [],
+            "sessions": [],
+            "workspace": str(ws_root),
+        }
+    )
 
     catalog: dict[str, Any] = {
         "home": str(resolved_home),
@@ -154,6 +200,7 @@ def offline_tool_catalog(
         "skills": skills_rows,
         "harnesses": harnesses_rows,
         "harness_auth_note": AUTH_UNVERIFIED_NOTE,
+        "native_cli": native_cli_status,
     }
 
     clean_query = query.strip()

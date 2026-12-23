@@ -4,18 +4,31 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
+import shutil
 import signal
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
+from pathlib import Path
 from typing import Any, TextIO
 
-from evi.config import KernelConfig, init_evi_home, resolve_evi_home
+from evi.config import (
+    KernelConfig,
+    TelegramConfig,
+    init_evi_home,
+    node_profile_home,
+    resolve_evi_home,
+    resolve_secret_ref,
+)
 from evi.daemon import RuntimeBusyError
 from evi.db import utc_now_iso
 from evi.model import LLMClient, LLMError
 from evi_adapters import operator
+from evi_adapters.telegram import TelegramError, TelegramPoller
 from evi_adapters.ui_http import DEFAULT_UI_PORT, serve_ui
 
 from evi_agent import __version__
@@ -23,8 +36,30 @@ from evi_agent.runtime import offline_tool_catalog, open_agent_runtime
 from evi_agent.workspace import resolve_workspace
 
 
+def _add_node_flags(p: argparse.ArgumentParser, *, top_level: bool = False) -> None:
+    default = None if top_level else argparse.SUPPRESS
+    grp = p.add_mutually_exclusive_group()
+    grp.add_argument(
+        "--personal",
+        dest="node_profile",
+        action="store_const",
+        const="personal",
+        default=default,
+        help="Target the Personal node (~/.evi).",
+    )
+    grp.add_argument(
+        "--work",
+        dest="node_profile",
+        action="store_const",
+        const="work",
+        default=default,
+        help="Target the Work node (~/.evi-work).",
+    )
+
+
 def _add_common_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--home", default=None, help="Explicit EVI_HOME directory (defaults to Core's resolution).")
+    _add_node_flags(p)
     p.add_argument(
         "--workspace",
         default=None,
@@ -35,9 +70,13 @@ def _add_common_flags(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="evi-agent",
-        description="Single persistent EVI agent with progressive tool disclosure, scoped workspace, and opt-in CLI harnesses.",
+        description=(
+            "Single persistent EVI agent with progressive tool disclosure, scoped workspace, "
+            "opt-in CLI harnesses, host-trusted native CLI sessions, and advisory tools."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    _add_node_flags(parser, top_level=True)
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Initialize an EVI_HOME node and separate agent workspace.")
@@ -45,7 +84,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--profile", choices=("personal", "work"), default=None, help="Optional Core node profile.")
     p_init.add_argument("--name", default=None, help="Optional human-readable node name.")
 
-    p_tools = sub.add_parser("tools", help="Inspect always-on, deferred, skill, and harness tools offline (no LLM).")
+    p_tools = sub.add_parser(
+        "tools",
+        help="Inspect always-on, deferred, skill, harness, and native CLI tools offline (no LLM).",
+    )
     _add_common_flags(p_tools)
     p_tools.add_argument("--query", default="", help="Optional search query to preview what tool_search would reveal.")
     p_tools.add_argument(
@@ -63,7 +105,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_up = sub.add_parser(
         "up",
-        help="Run a long-lived single-owner agent supervisor (supports harness sessions and optional EVI UI API).",
+        help="Run a long-lived single-owner agent supervisor (supports Telegram, CLI IPC, harnesses, and optional EVI UI API).",
     )
     _add_common_flags(p_up)
     p_up.add_argument(
@@ -84,6 +126,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Additional allowed browser Origin header for --ui (repeatable).",
     )
     p_up.add_argument("--verbose", action="store_true", help="Write verbose ROOT trace to logs/verbose.jsonl.")
+
+    p_env = sub.add_parser(
+        "launcher-env",
+        help="Print shell exports for EVI_BIN/EVI_PYTHON (or --unset to roll back) so plain `evi-app` runs EVI-agent.",
+    )
+    p_env.add_argument("--workspace", default=None, help="Optional EVI_WORKSPACE directory to export.")
+    p_env.add_argument("--bin-path", default=None, help="Explicit path to evi-app-agent launcher shim.")
+    p_env.add_argument("--python-path", default=None, help="Explicit path to Python 3.12+ interpreter.")
+    p_env.add_argument(
+        "--unset",
+        action="store_true",
+        help="Print unset statements to roll back plain `evi-app` to stock EVI Core.",
+    )
 
     return parser
 
@@ -130,6 +185,27 @@ def _format_catalog_text(cat: dict[str, Any]) -> str:
     else:
         lines.append("  - None configured.")
 
+    nc = cat.get("native_cli") or {}
+    lines.append("")
+    lines.append(
+        f"Opt-in host-trusted native CLI sessions ({nc.get('config_path', 'agent.toml')}, "
+        f"enabled={nc.get('enabled', False)}):"
+    )
+    if nc.get("config_error"):
+        lines.append(f"  - Config error (fail-closed): {nc['config_error']}")
+    elif nc.get("profiles"):
+        for p in nc["profiles"]:
+            lines.append(
+                f"  - {p['name']} (cli={p['cli']}, model={p['model'] or 'default'}, "
+                f"effort={p['reasoning_effort'] or 'default'}, access={p['access']}, "
+                f"trusted_account={p['trusted_account']}, installed={p['installed']}, "
+                f"runnable={p['runnable']}, auth={p['auth_status']})"
+            )
+    else:
+        lines.append("  - None configured (disabled by default).")
+    if nc.get("host_risk_note"):
+        lines.append(f"  Note: {nc['host_risk_note']}")
+
     if "query_preview" in cat:
         qp = cat["query_preview"]
         lines.extend([
@@ -140,6 +216,51 @@ def _format_catalog_text(cat: dict[str, Any]) -> str:
             f"  unavailable: {qp['unavailable']}",
         ])
     return "\n".join(lines) + "\n"
+
+
+def _locate_launcher_bin(explicit: str | None) -> Path | None:
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        return p if p.is_file() and os.access(p, os.X_OK) else None
+    # Resolving the interpreter symlink would leave the virtual environment.
+    sibling = Path(sys.executable).absolute().parent / "evi-app-agent"
+    if sibling.is_file() and os.access(sibling, os.X_OK):
+        return sibling
+    found = shutil.which("evi-app-agent")
+    return Path(found).resolve() if found else None
+
+
+def run_launcher_env_cli(
+    *,
+    workspace: str | None = None,
+    bin_path: str | None = None,
+    python_path: str | None = None,
+    unset: bool = False,
+    stdout: TextIO = sys.stdout,
+    stderr: TextIO = sys.stderr,
+) -> int:
+    """Print POSIX shell exports for plain `evi-app` opt-in via EVI_BIN / EVI_PYTHON / EVI_WORKSPACE."""
+    if unset:
+        stdout.write("unset EVI_BIN EVI_PYTHON EVI_WORKSPACE\n")
+        return 0
+    resolved_bin = _locate_launcher_bin(bin_path)
+    if resolved_bin is None:
+        stderr.write(
+            "Error: executable `evi-app-agent` not found. Install evi-agent into your EVI Python environment "
+            "(e.g. `pip install --no-index --no-build-isolation --no-deps -e ../EVI-core -e .`) "
+            "or pass --bin-path.\n"
+        )
+        return 1
+    py_target = Path(python_path or sys.executable).expanduser().absolute()
+    if not (py_target.is_file() and os.access(py_target, os.X_OK)):
+        stderr.write(f"Error: Python interpreter not executable: {py_target}\n")
+        return 1
+    stdout.write(f"export EVI_BIN={shlex.quote(str(resolved_bin))}\n")
+    stdout.write(f"export EVI_PYTHON={shlex.quote(str(py_target))}\n")
+    ws_val = workspace if workspace is not None else os.environ.get("EVI_WORKSPACE", "").strip()
+    if ws_val:
+        stdout.write(f"export EVI_WORKSPACE={shlex.quote(str(Path(ws_val).expanduser()))}\n")
+    return 0
 
 
 def run_init_cli(
@@ -169,9 +290,10 @@ def run_tools_cli(
     query: str = "",
     owner: str = "service",
     as_json: bool = False,
+    profile: str | None = None,
     stdout: TextIO = sys.stdout,
 ) -> int:
-    cat = offline_tool_catalog(home, workspace=workspace, query=query, owner=owner)
+    cat = offline_tool_catalog(home, workspace=workspace, query=query, owner=owner, profile=profile)
     if as_json:
         stdout.write(json.dumps(cat, indent=2, ensure_ascii=False) + "\n")
     else:
@@ -185,12 +307,14 @@ def run_chat_cli(
     workspace: str | None,
     prompt_parts: Sequence[str] = (),
     verbose: bool = False,
+    profile: str | None = None,
     llm: LLMClient | None = None,
     stdin: TextIO = sys.stdin,
     stdout: TextIO = sys.stdout,
     stderr: TextIO = sys.stderr,
     input_fn: Callable[[str], str] | None = None,
 ) -> int:
+    resolved_home = resolve_evi_home(home, profile=profile if home is None else None)
     prompt_arg = " ".join(p for p in prompt_parts if p).strip()
     is_interactive = input_fn is not None or stdin.isatty()
     piped_text = "" if (is_interactive or input_fn is not None) else stdin.read().strip()
@@ -200,14 +324,14 @@ def run_chat_cli(
     owner = "cli:chat" if single_turn else "agent:repl"
     try:
         bundle_ctx = open_agent_runtime(
-            home,
+            resolved_home,
             workspace=workspace,
             llm=llm,
             owner=owner,
             verbose=verbose,
         )
     except RuntimeBusyError:
-        cfg = KernelConfig.load(home)
+        cfg = KernelConfig.load(resolved_home)
         if not operator.service_owner(cfg):
             stderr.write("Error: EVI_HOME is already locked by another active runtime.\n")
             return 1
@@ -316,14 +440,7 @@ def run_chat_cli(
 
 
 def _default_ui_port(cfg: KernelConfig) -> int:
-    listen = cfg.node.listen.strip()
-    if ":" in listen:
-        raw_port = listen.rsplit(":", 1)[1]
-        if raw_port.isdigit():
-            port = int(raw_port)
-            if 0 <= port <= 65535:
-                return port
-    return DEFAULT_UI_PORT
+    return cfg.node.listen_port()
 
 
 def run_up_service(
@@ -334,93 +451,134 @@ def run_up_service(
     ui_port: int | None = None,
     ui_origins: Sequence[str] = (),
     verbose: bool = False,
+    profile: str | None = None,
     llm: LLMClient | None = None,
     stop_event: threading.Event | None = None,
     on_ready: Callable[[dict[str, Any]], None] | None = None,
+    telegram_poller_factory: Callable[[TelegramConfig], Any] | None = None,
     stdout: TextIO = sys.stdout,
     stderr: TextIO = sys.stderr,
 ) -> int:
-    """Run a long-lived EVI-agent owner loop (owner='service') with optional Core UI API."""
+    """Run a long-lived EVI-agent owner loop (owner='service') with Telegram, CLI IPC, and optional Core UI API."""
+    resolved_home = resolve_evi_home(home, profile=profile if home is None else None)
+    if enable_ui and not (resolved_home / "kernel.toml").is_file():
+        inferred_profile = profile
+        if inferred_profile is None and resolved_home == node_profile_home("work"):
+            inferred_profile = "work"
+        init_evi_home(resolved_home, profile=inferred_profile)
+
     stop = stop_event or threading.Event()
     install_signals = threading.current_thread() is threading.main_thread() and stop_event is None
+    configure_logs = stop_event is None
 
-    with (
-        open_agent_runtime(
-            home,
-            workspace=workspace,
-            llm=llm,
-            owner="service",
-            verbose=verbose,
-        ) as bundle,
-        ExitStack() as stack,
-    ):
-        rt = bundle.runtime
-        tick: Callable[[], None] | None = None
-        ready_info: dict[str, Any] = {
-            "home": str(rt.config.home),
-            "workspace": str(bundle.workspace.root),
-            "epoch_id": rt.mmu.epoch_id,
-            "ui_port": None,
-            "ui_token_path": None,
-        }
-        if enable_ui:
-            target_port = _default_ui_port(rt.config) if ui_port is None else ui_port
-            bound_port, token_path, tick = stack.enter_context(
-                serve_ui(
-                    rt,
-                    port=target_port,
-                    allowed_origins=tuple(ui_origins),
+    try:
+        if configure_logs:
+            operator.configure_service_logging(verbose=verbose, home=resolved_home)
+        with (
+            open_agent_runtime(
+                resolved_home,
+                workspace=workspace,
+                llm=llm,
+                owner="service",
+                verbose=verbose,
+            ) as bundle,
+            ExitStack() as stack,
+        ):
+            rt = bundle.runtime
+            if configure_logs:
+                operator.configure_service_logging(verbose=verbose, home=rt.config.home, scrubber=rt.scrubber)
+
+            # Reuse Core's stock Telegram poller and owner validation when enabled in kernel.toml.
+            tg_cfg = rt.config.telegram
+            poller: Any = None
+            if tg_cfg.enabled:
+                if rt.db.get_meta("telegram_owner") not in {None, str(tg_cfg.allowed_user_id)}:
+                    raise ValueError("Telegram owner changed. Use a separate home.")
+                resolve_secret_ref(tg_cfg.bot_token_ref)
+                factory = telegram_poller_factory or TelegramPoller
+                poller = factory(tg_cfg)
+
+            tick: Callable[[], None] | None = None
+            ready_info: dict[str, Any] = {
+                "home": str(rt.config.home),
+                "workspace": str(bundle.workspace.root),
+                "epoch_id": rt.mmu.epoch_id,
+                "telegram_enabled": tg_cfg.enabled,
+                "ui_port": None,
+                "ui_token_path": None,
+            }
+            if enable_ui:
+                target_port = _default_ui_port(rt.config) if ui_port is None else ui_port
+                # Keep stock UI safety: never enable interactive host terminal or external browser CDP here.
+                bound_port, token_path, tick = stack.enter_context(
+                    serve_ui(
+                        rt,
+                        port=target_port,
+                        allowed_origins=tuple(ui_origins),
+                    )
                 )
-            )
-            ready_info["ui_port"] = bound_port
-            ready_info["ui_token_path"] = str(token_path)
+                ready_info["ui_port"] = bound_port
+                ready_info["ui_token_path"] = str(token_path)
+                stdout.write(
+                    f"EVI-agent UI API listening on http://127.0.0.1:{bound_port} "
+                    f"(token file: {token_path})\n"
+                )
+
             stdout.write(
-                f"EVI-agent UI API listening on http://127.0.0.1:{bound_port} "
-                f"(token file: {token_path})\n"
+                f"EVI-agent up (version={__version__}, epoch={rt.mmu.epoch_id}, "
+                f"telegram={tg_cfg.enabled}, home={rt.config.home}, workspace={bundle.workspace.root})\n"
             )
+            stdout.flush()
+            if on_ready is not None:
+                on_ready(ready_info)
 
-        stdout.write(
-            f"EVI-agent up (version={__version__}, epoch={rt.mmu.epoch_id}, "
-            f"home={rt.config.home}, workspace={bundle.workspace.root})\n"
-        )
-        stdout.flush()
-        if on_ready is not None:
-            on_ready(ready_info)
-
-        prev_term = None
-        if install_signals:
-            prev_term = signal.signal(signal.SIGTERM, lambda *_: stop.set())
-        try:
-            while not stop.is_set():
-                if tick is not None:
-                    tick()
-                try:
-                    rt.pump()
-                except LLMError as exc:
-                    stderr.write(f"Warning: {rt.scrubber.scrub(str(exc))}\n")
-                    stderr.flush()
-                    stop.wait(1.0)
-                    continue
-                rows = rt.db.conn.execute(
-                    "SELECT d.event_id, d.body FROM deliveries d "
-                    "JOIN inbox_queue q ON q.id = d.event_id "
-                    "WHERE d.target = 'cli' AND d.delivered_at IS NULL AND q.source != 'operator' "
-                    "ORDER BY d.event_id LIMIT 32"
-                ).fetchall()
-                for row in rows:
-                    stdout.write(f"{row['body']}\n")
-                    stdout.flush()
-                    with rt.db.conn:
-                        rt.db.conn.execute(
-                            "UPDATE deliveries SET delivered_at = ? WHERE event_id = ?",
-                            (utc_now_iso(), row["event_id"]),
-                        )
-                stop.wait(0.15)
-        except KeyboardInterrupt:
-            return 0
-        finally:
-            if install_signals and prev_term is not None:
-                signal.signal(signal.SIGTERM, prev_term)
+            prev_term = None
+            prev_hup = None
+            if install_signals:
+                prev_term = signal.signal(signal.SIGTERM, lambda *_: stop.set())
+                if hasattr(signal, "SIGHUP"):
+                    prev_hup = signal.signal(signal.SIGHUP, lambda *_: stop.set())
+            retry_after = 0.0
+            try:
+                while not stop.is_set():
+                    if tick is not None:
+                        tick()
+                    try:
+                        if poller is not None and time.monotonic() >= retry_after:
+                            poller.poll_once(rt)
+                        else:
+                            rt.pump()
+                    except (LLMError, TelegramError) as exc:
+                        stderr.write(f"Warning: {rt.scrubber.scrub(str(exc))}\n")
+                        stderr.flush()
+                        retry_after = time.monotonic() + 3.0
+                        stop.wait(1.0)
+                        continue
+                    rows = rt.db.conn.execute(
+                        "SELECT d.event_id, d.body FROM deliveries d "
+                        "JOIN inbox_queue q ON q.id = d.event_id "
+                        "WHERE d.target = 'cli' AND d.delivered_at IS NULL AND q.source != 'operator' "
+                        "ORDER BY d.event_id LIMIT 32"
+                    ).fetchall()
+                    for row in rows:
+                        stdout.write(f"{row['body']}\n")
+                        stdout.flush()
+                        with rt.db.conn:
+                            rt.db.conn.execute(
+                                "UPDATE deliveries SET delivered_at = ? WHERE event_id = ?",
+                                (utc_now_iso(), row["event_id"]),
+                            )
+                    stop.wait(0.15)
+            except KeyboardInterrupt:
+                return 0
+            finally:
+                if install_signals and prev_term is not None:
+                    signal.signal(signal.SIGTERM, prev_term)
+                if install_signals and prev_hup is not None and hasattr(signal, "SIGHUP"):
+                    signal.signal(signal.SIGHUP, prev_hup)
+    finally:
+        if configure_logs:
+            operator.close_service_log_handlers()
     return 0
 
 
@@ -434,12 +592,26 @@ def main(
     err = sys.stderr if stderr is None else stderr
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
+    node_profile: str | None = getattr(args, "node_profile", None)
+    if getattr(args, "home", None) and node_profile:
+        parser.error("Cannot combine --home with --personal/--work")
     try:
+        if args.command == "launcher-env":
+            return run_launcher_env_cli(
+                workspace=args.workspace,
+                bin_path=args.bin_path,
+                python_path=args.python_path,
+                unset=args.unset,
+                stdout=out,
+                stderr=err,
+            )
         if args.command == "init":
+            if args.profile and node_profile and args.profile != node_profile:
+                parser.error("Cannot combine conflicting --profile with --personal/--work")
             return run_init_cli(
                 home=args.home,
                 workspace=args.workspace,
-                profile=args.profile,
+                profile=args.profile or node_profile,
                 name=args.name,
                 stdout=out,
             )
@@ -450,6 +622,7 @@ def main(
                 query=args.query,
                 owner=args.owner,
                 as_json=args.as_json,
+                profile=node_profile,
                 stdout=out,
             )
         if args.command == "chat":
@@ -458,6 +631,7 @@ def main(
                 workspace=args.workspace,
                 prompt_parts=args.prompt,
                 verbose=args.verbose,
+                profile=node_profile,
                 stdout=out,
                 stderr=err,
             )
@@ -469,6 +643,7 @@ def main(
                 ui_port=args.ui_port,
                 ui_origins=args.ui_origin,
                 verbose=args.verbose,
+                profile=node_profile,
                 stdout=out,
                 stderr=err,
             )
