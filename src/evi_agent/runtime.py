@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from evi_agent.native_cli import (
     HOST_RISK_NOTE,
     NativeSessionManager,
     build_native_cli_tools,
+    update_native_config,
 )
 from evi_agent.workspace import WorkspaceScope, build_workspace_tools, resolve_workspace
 
@@ -163,10 +165,24 @@ def build_agent_extensions(
         own = build_agents_zone_a_blocks(rt.config.home, workspace_scope, scrubber=rt.scrubber)
         return (*inherited, *own)
 
+    def _agent_security_inspect(cfg: KernelConfig) -> dict[str, Any]:
+        return {
+            "version": __version__,
+            "workspace": str(workspace_scope.root),
+            "workspace_exists": workspace_scope.root.is_dir(),
+            "native_cli": manager.inspect_status(cfg, owner="service"),
+        }
+
+    def _agent_security_update(cfg: KernelConfig, payload: Mapping[str, Any]) -> dict[str, Any]:
+        res = update_native_config(cfg.home, payload)
+        return {**res, "native_cli": manager.inspect_status(cfg, owner="service")}
+
     merged = replace(
         base,
         tools=(*base_tools, *registry.build_extensions()),
         extra_zone_a=_agent_extra_zone_a,
+        security_inspect=_agent_security_inspect,
+        security_update=_agent_security_update,
     )
     return merged, registry
 

@@ -37,7 +37,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from evi.config import KernelConfig, WorkbenchManifest
+from evi.config import (
+    KernelConfig,
+    WorkbenchManifest,
+    _set_toml_table_keys,
+    atomic_write_text,
+    kernel_config_lock,
+)
 from evi.daemon import KernelRuntime
 from evi.guard import guarded, stop_group
 from evi.model import ToolSpec
@@ -295,6 +301,128 @@ def _read_safe_agent_toml(path: Path) -> str:
         raise ValueError(f"{AGENT_CONFIG_FILENAME} must be valid UTF-8") from exc
 
 
+def _parse_native_config_text(cfg_path: Path, text: str) -> NativeCLIConfig:
+    parsed = tomllib.loads(text)
+    native_tb = _as_table(parsed.get("native_cli"), "[native_cli]")
+    enabled = _as_bool(native_tb.get("enabled"), False, "native_cli.enabled")
+    allow_workspace = _as_bool(native_tb.get("allow_workspace"), True, "native_cli.allow_workspace")
+    max_concurrent = _as_int(native_tb.get("max_concurrent_jobs"), 2, 1, 4, "native_cli.max_concurrent_jobs")
+    max_completed = _as_int(native_tb.get("max_completed_jobs"), 16, 1, 64, "native_cli.max_completed_jobs")
+    max_sessions = _as_int(native_tb.get("max_sessions"), 32, 1, 128, "native_cli.max_sessions")
+    max_timeout = _as_int(native_tb.get("max_timeout_sec"), 300, 1, 900, "native_cli.max_timeout_sec")
+    default_timeout = _as_int(
+        native_tb.get("default_timeout_sec"),
+        min(120, max_timeout),
+        1,
+        max_timeout,
+        "native_cli.default_timeout_sec",
+    )
+    max_output = _as_int(native_tb.get("max_output_chars"), 16_000, 1024, 64_000, "native_cli.max_output_chars")
+
+    raw_targets = _as_table(native_tb.get("targets"), "[native_cli.targets]")
+    targets: dict[str, str] = {}
+    for t_name, t_path in raw_targets.items():
+        if not isinstance(t_name, str) or not _NAME_RE.fullmatch(t_name) or t_name == "workspace":
+            raise ValueError(f"Invalid target name in [native_cli.targets]: {t_name!r}")
+        if not isinstance(t_path, str) or not t_path.strip() or "\x00" in t_path:
+            raise ValueError(f"Target {t_name!r} path must be a non-empty string")
+        targets[t_name] = t_path.strip()
+
+    raw_profiles = _as_table(native_tb.get("profiles"), "[native_cli.profiles]")
+    profiles: dict[str, NativeProfileConfig] = {}
+    for p_name, p_raw in raw_profiles.items():
+        if not isinstance(p_name, str) or not _NAME_RE.fullmatch(p_name):
+            raise ValueError(f"Invalid native profile name: {p_name!r}")
+        p_tb = _as_table(p_raw, f"[native_cli.profiles.{p_name}]")
+        cli = str(p_tb.get("cli") or "").strip().lower()
+        if cli not in SUPPORTED_NATIVE_CLIS:
+            raise ValueError(
+                f"Profile {p_name!r}: unsupported cli {cli!r}; expected {sorted(SUPPORTED_NATIVE_CLIS)}"
+            )
+        p_enabled = _as_bool(p_tb.get("enabled"), False, f"profiles.{p_name}.enabled")
+        default_exe = "claude" if cli == "claude_code" else cli
+        exe_raw = str(p_tb.get("executable") if p_tb.get("executable") is not None else default_exe)
+        executable = _validate_executable(exe_raw, f"profiles.{p_name}.executable")
+        provider = _validate_safe_option_value(str(p_tb.get("provider") or ""), f"profiles.{p_name}.provider")
+        model = _validate_safe_option_value(str(p_tb.get("model") or ""), f"profiles.{p_name}.model")
+        if provider and (cli not in {"pi", "omp"} or not model):
+            raise ValueError(f"Profile {p_name!r}: provider requires pi or omp and a model")
+        if cli == "omp" and provider and "/" in model and not model.startswith(provider + "/"):
+            raise ValueError(f"Profile {p_name!r}: provider conflicts with the model prefix")
+        effort = _validate_safe_option_value(
+            str(p_tb.get("reasoning_effort") or ""), f"profiles.{p_name}.reasoning_effort"
+        ).lower()
+        if effort and effort not in CLI_REASONING_EFFORTS[cli]:
+            raise ValueError(
+                f"Profile {p_name!r}: unsupported reasoning_effort {effort!r} for {cli}; "
+                f"expected {sorted(CLI_REASONING_EFFORTS[cli])}"
+            )
+        access = str(p_tb.get("access") or "read_only").strip().lower()
+        if access not in SUPPORTED_ACCESS_MODES:
+            raise ValueError(
+                f"Profile {p_name!r}: unsupported access {access!r}; expected {sorted(SUPPORTED_ACCESS_MODES)}"
+            )
+        trusted_account = _as_bool(
+            p_tb.get("trusted_account"), False, f"profiles.{p_name}.trusted_account"
+        )
+        provider_home = str(p_tb.get("provider_home") or "").strip()
+        if provider_home and "\x00" in provider_home:
+            raise ValueError(f"Profile {p_name!r}: invalid provider_home")
+        raw_ptargets = p_tb.get("targets")
+        if raw_ptargets is None:
+            p_targets: tuple[str, ...] = ("workspace",)
+        else:
+            if not isinstance(raw_ptargets, list) or not raw_ptargets:
+                raise ValueError(f"Profile {p_name!r}.targets must be a non-empty list of target names")
+            cleaned_targets: list[str] = []
+            for item in raw_ptargets:
+                if not isinstance(item, str) or not _NAME_RE.fullmatch(item):
+                    raise ValueError(f"Profile {p_name!r}: invalid target name {item!r}")
+                if item != "workspace" and item not in targets:
+                    raise ValueError(
+                        f"Profile {p_name!r}: target {item!r} is not declared in [native_cli.targets]"
+                    )
+                if item not in cleaned_targets:
+                    cleaned_targets.append(item)
+            p_targets = tuple(cleaned_targets)
+        p_timeout = (
+            _as_int(p_tb.get("timeout_sec"), default_timeout, 1, max_timeout, f"profiles.{p_name}.timeout_sec")
+            if p_tb.get("timeout_sec") is not None
+            else None
+        )
+        allow_advisor = _as_bool(p_tb.get("allow_advisor"), True, f"profiles.{p_name}.allow_advisor")
+        profiles[p_name] = NativeProfileConfig(
+            name=p_name,
+            cli=cli,
+            enabled=p_enabled,
+            executable=executable,
+            provider=provider,
+            model=model,
+            reasoning_effort=effort,
+            access=access,
+            trusted_account=trusted_account,
+            provider_home=provider_home,
+            targets=p_targets,
+            timeout_sec=p_timeout,
+            allow_advisor=allow_advisor,
+        )
+
+    return NativeCLIConfig(
+        config_path=cfg_path,
+        exists=True,
+        enabled=enabled,
+        allow_workspace=allow_workspace,
+        max_concurrent_jobs=max_concurrent,
+        max_completed_jobs=max_completed,
+        max_sessions=max_sessions,
+        default_timeout_sec=default_timeout,
+        max_timeout_sec=max_timeout,
+        max_output_chars=max_output,
+        targets=targets,
+        profiles=profiles,
+    )
+
+
 def load_native_config(evi_home: Path, *, strict: bool = True) -> NativeCLIConfig:
     """Load `$EVI_HOME/agent.toml`. Missing file returns a disabled-by-default config."""
     cfg_path = evi_home / AGENT_CONFIG_FILENAME
@@ -303,125 +431,7 @@ def load_native_config(evi_home: Path, *, strict: bool = True) -> NativeCLIConfi
 
     try:
         text = _read_safe_agent_toml(cfg_path)
-        parsed = tomllib.loads(text)
-        native_tb = _as_table(parsed.get("native_cli"), "[native_cli]")
-        enabled = _as_bool(native_tb.get("enabled"), False, "native_cli.enabled")
-        allow_workspace = _as_bool(native_tb.get("allow_workspace"), True, "native_cli.allow_workspace")
-        max_concurrent = _as_int(native_tb.get("max_concurrent_jobs"), 2, 1, 4, "native_cli.max_concurrent_jobs")
-        max_completed = _as_int(native_tb.get("max_completed_jobs"), 16, 1, 64, "native_cli.max_completed_jobs")
-        max_sessions = _as_int(native_tb.get("max_sessions"), 32, 1, 128, "native_cli.max_sessions")
-        max_timeout = _as_int(native_tb.get("max_timeout_sec"), 300, 1, 900, "native_cli.max_timeout_sec")
-        default_timeout = _as_int(
-            native_tb.get("default_timeout_sec"),
-            min(120, max_timeout),
-            1,
-            max_timeout,
-            "native_cli.default_timeout_sec",
-        )
-        max_output = _as_int(native_tb.get("max_output_chars"), 16_000, 1024, 64_000, "native_cli.max_output_chars")
-
-        raw_targets = _as_table(native_tb.get("targets"), "[native_cli.targets]")
-        targets: dict[str, str] = {}
-        for t_name, t_path in raw_targets.items():
-            if not isinstance(t_name, str) or not _NAME_RE.fullmatch(t_name) or t_name == "workspace":
-                raise ValueError(f"Invalid target name in [native_cli.targets]: {t_name!r}")
-            if not isinstance(t_path, str) or not t_path.strip() or "\x00" in t_path:
-                raise ValueError(f"Target {t_name!r} path must be a non-empty string")
-            targets[t_name] = t_path.strip()
-
-        raw_profiles = _as_table(native_tb.get("profiles"), "[native_cli.profiles]")
-        profiles: dict[str, NativeProfileConfig] = {}
-        for p_name, p_raw in raw_profiles.items():
-            if not isinstance(p_name, str) or not _NAME_RE.fullmatch(p_name):
-                raise ValueError(f"Invalid native profile name: {p_name!r}")
-            p_tb = _as_table(p_raw, f"[native_cli.profiles.{p_name}]")
-            cli = str(p_tb.get("cli") or "").strip().lower()
-            if cli not in SUPPORTED_NATIVE_CLIS:
-                raise ValueError(
-                    f"Profile {p_name!r}: unsupported cli {cli!r}; expected {sorted(SUPPORTED_NATIVE_CLIS)}"
-                )
-            p_enabled = _as_bool(p_tb.get("enabled"), False, f"profiles.{p_name}.enabled")
-            default_exe = "claude" if cli == "claude_code" else cli
-            exe_raw = str(p_tb.get("executable") if p_tb.get("executable") is not None else default_exe)
-            executable = _validate_executable(exe_raw, f"profiles.{p_name}.executable")
-            provider = _validate_safe_option_value(str(p_tb.get("provider") or ""), f"profiles.{p_name}.provider")
-            model = _validate_safe_option_value(str(p_tb.get("model") or ""), f"profiles.{p_name}.model")
-            if provider and (cli not in {"pi", "omp"} or not model):
-                raise ValueError(f"Profile {p_name!r}: provider requires pi or omp and a model")
-            if cli == "omp" and provider and "/" in model and not model.startswith(provider + "/"):
-                raise ValueError(f"Profile {p_name!r}: provider conflicts with the model prefix")
-            effort = _validate_safe_option_value(
-                str(p_tb.get("reasoning_effort") or ""), f"profiles.{p_name}.reasoning_effort"
-            ).lower()
-            if effort and effort not in CLI_REASONING_EFFORTS[cli]:
-                raise ValueError(
-                    f"Profile {p_name!r}: unsupported reasoning_effort {effort!r} for {cli}; "
-                    f"expected {sorted(CLI_REASONING_EFFORTS[cli])}"
-                )
-            access = str(p_tb.get("access") or "read_only").strip().lower()
-            if access not in SUPPORTED_ACCESS_MODES:
-                raise ValueError(
-                    f"Profile {p_name!r}: unsupported access {access!r}; expected {sorted(SUPPORTED_ACCESS_MODES)}"
-                )
-            trusted_account = _as_bool(
-                p_tb.get("trusted_account"), False, f"profiles.{p_name}.trusted_account"
-            )
-            provider_home = str(p_tb.get("provider_home") or "").strip()
-            if provider_home and "\x00" in provider_home:
-                raise ValueError(f"Profile {p_name!r}: invalid provider_home")
-            raw_ptargets = p_tb.get("targets")
-            if raw_ptargets is None:
-                p_targets: tuple[str, ...] = ("workspace",)
-            else:
-                if not isinstance(raw_ptargets, list) or not raw_ptargets:
-                    raise ValueError(f"Profile {p_name!r}.targets must be a non-empty list of target names")
-                cleaned_targets: list[str] = []
-                for item in raw_ptargets:
-                    if not isinstance(item, str) or not _NAME_RE.fullmatch(item):
-                        raise ValueError(f"Profile {p_name!r}: invalid target name {item!r}")
-                    if item != "workspace" and item not in targets:
-                        raise ValueError(
-                            f"Profile {p_name!r}: target {item!r} is not declared in [native_cli.targets]"
-                        )
-                    if item not in cleaned_targets:
-                        cleaned_targets.append(item)
-                p_targets = tuple(cleaned_targets)
-            p_timeout = (
-                _as_int(p_tb.get("timeout_sec"), default_timeout, 1, max_timeout, f"profiles.{p_name}.timeout_sec")
-                if p_tb.get("timeout_sec") is not None
-                else None
-            )
-            allow_advisor = _as_bool(p_tb.get("allow_advisor"), True, f"profiles.{p_name}.allow_advisor")
-            profiles[p_name] = NativeProfileConfig(
-                name=p_name,
-                cli=cli,
-                enabled=p_enabled,
-                executable=executable,
-                provider=provider,
-                model=model,
-                reasoning_effort=effort,
-                access=access,
-                trusted_account=trusted_account,
-                provider_home=provider_home,
-                targets=p_targets,
-                timeout_sec=p_timeout,
-                allow_advisor=allow_advisor,
-            )
-
-        return NativeCLIConfig(
-            config_path=cfg_path,
-            exists=True,
-            enabled=enabled,
-            allow_workspace=allow_workspace,
-            max_concurrent_jobs=max_concurrent,
-            max_completed_jobs=max_completed,
-            max_sessions=max_sessions,
-            default_timeout_sec=default_timeout,
-            max_timeout_sec=max_timeout,
-            max_output_chars=max_output,
-            targets=targets,
-            profiles=profiles,
-        )
+        return _parse_native_config_text(cfg_path, text)
     except (OSError, TypeError, ValueError) as exc:
         if strict:
             raise ValueError(f"Invalid {AGENT_CONFIG_FILENAME}: {exc}") from exc
@@ -431,6 +441,112 @@ def load_native_config(evi_home: Path, *, strict: bool = True) -> NativeCLIConfi
             enabled=False,
             config_error=f"Invalid {AGENT_CONFIG_FILENAME}: {exc}",
         )
+
+
+def _find_example_agent_toml() -> str:
+    candidates = (
+        Path(__file__).resolve().parents[2] / "examples" / "agent.example.toml",
+        Path.home() / ".local" / "share" / "evi" / "agent.example.toml",
+    )
+    for cand in candidates:
+        if cand.is_file() and not cand.is_symlink():
+            try:
+                return cand.read_text(encoding="utf-8")
+            except OSError:
+                continue
+    return "[native_cli]\nenabled = false\nallow_workspace = true\n"
+
+
+def update_native_config(evi_home: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Atomically validate and update safe toggleable fields in `$EVI_HOME/agent.toml`."""
+    with kernel_config_lock(evi_home) as locked_home:
+        cfg_path = locked_home / AGENT_CONFIG_FILENAME
+        if cfg_path.is_symlink() or cfg_path.parent.is_symlink():
+            raise SandboxViolationError(f"Refusing symlink for {AGENT_CONFIG_FILENAME}")
+
+        reset_safe = payload.get("reset_safe") is True
+        init_example = payload.get("init_example") is True
+        if not cfg_path.exists():
+            if reset_safe:
+                return {"changed": False, "configured": False}
+            raw_text = _find_example_agent_toml()
+            existing_cfg = _parse_native_config_text(cfg_path, raw_text)
+        else:
+            raw_text = _read_safe_agent_toml(cfg_path)
+            existing_cfg = _parse_native_config_text(cfg_path, raw_text)
+
+        updated = raw_text
+        changed = init_example and not cfg_path.exists()
+
+        if reset_safe:
+            if existing_cfg.enabled:
+                updated = _set_toml_table_keys(updated, "native_cli", {"enabled": False})
+                changed = True
+            for pname, prof in sorted(existing_cfg.profiles.items()):
+                p_updates: dict[str, Any] = {}
+                if prof.enabled:
+                    p_updates["enabled"] = False
+                if prof.access != "read_only":
+                    p_updates["access"] = "read_only"
+                if p_updates:
+                    updated = _set_toml_table_keys(updated, f"native_cli.profiles.{pname}", p_updates)
+                    changed = True
+            if changed:
+                _parse_native_config_text(cfg_path, updated)
+                atomic_write_text(cfg_path, updated, mode=0o600)
+            return {"changed": changed, "configured": True}
+
+        ncli_updates: dict[str, Any] = {}
+        if "native_cli_enabled" in payload and payload["native_cli_enabled"] is not None:
+            val = payload["native_cli_enabled"]
+            if type(val) is not bool:
+                raise ValueError("native_cli_enabled must be a boolean")
+            ncli_updates["enabled"] = val
+        if "allow_workspace" in payload and payload["allow_workspace"] is not None:
+            val = payload["allow_workspace"]
+            if type(val) is not bool:
+                raise ValueError("allow_workspace must be a boolean")
+            ncli_updates["allow_workspace"] = val
+        if ncli_updates:
+            updated = _set_toml_table_keys(updated, "native_cli", ncli_updates)
+            changed = True
+
+        raw_profiles = payload.get("profiles")
+        if raw_profiles is not None:
+            if not isinstance(raw_profiles, Mapping):
+                raise ValueError("agent.profiles must be a mapping of profile names to settings")
+            for raw_name, raw_patch in raw_profiles.items():
+                pname = str(raw_name).strip()
+                if pname not in existing_cfg.profiles:
+                    raise ValueError(f"Unknown native CLI profile in agent.toml: {pname!r}")
+                if not isinstance(raw_patch, Mapping):
+                    raise TypeError(f"Profile update for {pname!r} must be an object")
+                p_updates = {}
+                if "enabled" in raw_patch and raw_patch["enabled"] is not None:
+                    if type(raw_patch["enabled"]) is not bool:
+                        raise ValueError(f"profiles.{pname}.enabled must be a boolean")
+                    p_updates["enabled"] = raw_patch["enabled"]
+                if "access" in raw_patch and raw_patch["access"] is not None:
+                    acc = str(raw_patch["access"]).strip().lower()
+                    if acc not in SUPPORTED_ACCESS_MODES:
+                        raise ValueError(f"profiles.{pname}.access must be read_only or edit")
+                    p_updates["access"] = acc
+                if "allow_advisor" in raw_patch and raw_patch["allow_advisor"] is not None:
+                    if type(raw_patch["allow_advisor"]) is not bool:
+                        raise ValueError(f"profiles.{pname}.allow_advisor must be a boolean")
+                    p_updates["allow_advisor"] = raw_patch["allow_advisor"]
+                if "trusted_account" in raw_patch and raw_patch["trusted_account"] is not None:
+                    if type(raw_patch["trusted_account"]) is not bool:
+                        raise ValueError(f"profiles.{pname}.trusted_account must be a boolean")
+                    p_updates["trusted_account"] = raw_patch["trusted_account"]
+                if p_updates:
+                    updated = _set_toml_table_keys(updated, f"native_cli.profiles.{pname}", p_updates)
+                    changed = True
+
+        if changed:
+            _parse_native_config_text(cfg_path, updated)
+            atomic_write_text(cfg_path, updated, mode=0o600)
+        return {"changed": changed, "configured": cfg_path.is_file()}
 
 
 def _check_directory_respects_core_trust(
@@ -1385,6 +1501,7 @@ class NativeSessionManager:
             "config_path": str(ncfg.config_path),
             "configured": ncfg.exists,
             "enabled": ncfg.enabled,
+            "allow_workspace": ncfg.allow_workspace,
             "config_error": ncfg.config_error,
             "can_run_sync": can_sync,
             "can_run_async": can_sync and owner != "cli:chat",

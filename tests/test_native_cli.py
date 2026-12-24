@@ -894,6 +894,88 @@ access = "read_only"
                 self.assertEqual(res_denied["status"], "failed")
                 self.assertIn("Bash", res_denied["error"])
 
+    def test_ui_security_hooks_toggle_and_reset_agent_toml(self) -> None:
+        import urllib.error
+        import urllib.request
+
+        from evi_adapters.ui_http import serve_ui
+
+        def _req(port: int, tok: str, method: str, path: str, body: dict[str, object] | None = None) -> tuple[int, dict[str, object]]:
+            raw = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {"Authorization": f"Bearer {tok}"}
+            if raw is not None:
+                headers["Content-Type"] = "application/json"
+            req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=raw, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return int(resp.status), json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                return int(exc.code), json.loads(exc.read().decode("utf-8"))
+
+        with make_tempdir() as td:
+            home, ws = init_temp_env(Path(td))
+            with (
+                open_agent_runtime(home, workspace=ws, llm=ScriptedLLM([]), owner="service") as bundle,
+                serve_ui(bundle.runtime, port=0) as (port, tok_path, _tick),
+            ):
+                tok = tok_path.read_text(encoding="utf-8").strip()
+
+                code, sec = _req(port, tok, "GET", "/api/v1/security")
+                self.assertEqual(code, 200)
+                self.assertIsInstance(sec["agent"], dict)
+                self.assertFalse(sec["agent"]["native_cli"]["configured"])
+
+                # Initialize agent.toml from template (disabled by default, no confirm needed)
+                code, sec = _req(port, tok, "POST", "/api/v1/security", {"agent": {"init_example": True}})
+                self.assertEqual(code, 200)
+                self.assertTrue(sec["agent"]["native_cli"]["configured"])
+                self.assertFalse(sec["agent"]["native_cli"]["enabled"])
+
+                # Enabling native_cli + edit access without confirm_relax -> 400
+                code, err = _req(
+                    port,
+                    tok,
+                    "POST",
+                    "/api/v1/security",
+                    {
+                        "agent": {
+                            "native_cli_enabled": True,
+                            "profiles": {"omp_neon_high": {"enabled": True, "access": "edit"}},
+                        }
+                    },
+                )
+                self.assertEqual(code, 400)
+                self.assertEqual(err["error"], "confirmation_required")
+
+                # With confirm_relax=true -> 200, edit access active and counted as high-risk guard
+                code, sec = _req(
+                    port,
+                    tok,
+                    "POST",
+                    "/api/v1/security",
+                    {
+                        "confirm_relax": True,
+                        "agent": {
+                            "native_cli_enabled": True,
+                            "profiles": {"omp_neon_high": {"enabled": True, "access": "edit"}},
+                        },
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(sec["agent"]["native_cli"]["enabled"])
+                omp = next(p for p in sec["agent"]["native_cli"]["profiles"] if p["name"] == "omp_neon_high")
+                self.assertTrue(omp["enabled"])
+                self.assertEqual(omp["access"], "edit")
+                self.assertGreaterEqual(sec["high_risk_guards_count"], 1)
+
+                # Reset to safe defaults disables native_cli and restores read_only
+                code, reset_res = _req(port, tok, "POST", "/api/v1/security/reset", {})
+                self.assertEqual(code, 200)
+                self.assertFalse(reset_res["agent"]["native_cli"]["enabled"])
+                omp2 = next(p for p in reset_res["agent"]["native_cli"]["profiles"] if p["name"] == "omp_neon_high")
+                self.assertFalse(omp2["enabled"])
+                self.assertEqual(omp2["access"], "read_only")
+
 
 if __name__ == "__main__":
     unittest.main()
