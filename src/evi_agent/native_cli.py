@@ -1,7 +1,7 @@
 """Opt-in host-trusted native CLI session backend for codex, claude_code, pi, omp, and agy.
 
 Security and operational boundaries:
-- Separate from EVI Core's isolated `harness_run` / `ProcessManager` path; no automatic fallback.
+- Separate from EVI Core's isolated `ProcessManager` (`proc_spawn` / `proc_ctl`) path; no automatic fallback.
 - Configured strictly per-EVI_HOME in `$EVI_HOME/agent.toml` (outside the workspace).
 - Disabled by default (`[native_cli].enabled = false` and per-profile `enabled = false`).
 - Cwd is NOT a sandbox: native CLI processes run on the host under the operator's OS user.
@@ -56,12 +56,22 @@ from evi.sandbox import (
 )
 
 from evi_agent.disclosure import DeferredTool
-from evi_agent.harnesses import (
-    AUTH_UNVERIFIED_NOTE,
-    AUTH_UNVERIFIED_STATUS,
-    is_command_installed,
-)
 from evi_agent.workspace import WorkspaceScope
+
+AUTH_UNVERIFIED_STATUS = "unverified"
+AUTH_UNVERIFIED_NOTE = (
+    "Binary presence does not confirm provider authentication, API credentials, or account login."
+)
+
+
+def is_command_installed(cmd0: str) -> bool:
+    """Return True if an executable command exists on this host."""
+    if not cmd0:
+        return False
+    if "/" in cmd0:
+        p = Path(cmd0)
+        return p.is_file() and os.access(p, os.X_OK)
+    return shutil.which(cmd0) is not None
 
 AGENT_CONFIG_FILENAME = "agent.toml"
 MAX_AGENT_TOML_BYTES = 128 * 1024

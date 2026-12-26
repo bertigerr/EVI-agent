@@ -23,9 +23,9 @@ from evi.daemon import KernelRuntime
 from evi.model import ToolSpec
 
 from evi_agent.disclosure import DeferredTool
-from evi_agent.harnesses import AUTH_UNVERIFIED_STATUS
 from evi_agent.native_cli import (
     AGENT_CONFIG_FILENAME,
+    AUTH_UNVERIFIED_STATUS,
     TOOL_RESULT_LIMIT,
     NativeCLIConfig,
     NativeProfileConfig,

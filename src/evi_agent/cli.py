@@ -73,7 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="evi-agent",
         description=(
             "Single persistent EVI agent with progressive tool disclosure, scoped workspace, "
-            "opt-in CLI harnesses, host-trusted native CLI sessions, and advisory tools."
+            "host-trusted native CLI sessions, and advisory tools."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -87,7 +87,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tools = sub.add_parser(
         "tools",
-        help="Inspect always-on, deferred, skill, harness, and native CLI tools offline (no LLM).",
+        help="Inspect always-on, deferred, skill, and native CLI tools offline (no LLM).",
     )
     _add_common_flags(p_tools)
     p_tools.add_argument("--query", default="", help="Optional search query to preview what tool_search would reveal.")
@@ -106,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_up = sub.add_parser(
         "up",
-        help="Run a long-lived single-owner agent supervisor (supports Telegram, CLI IPC, harnesses, and optional EVI UI API).",
+        help="Run a long-lived single-owner agent supervisor (supports Telegram, CLI IPC, native CLIs, and optional EVI UI API).",
     )
     _add_common_flags(p_up)
     p_up.add_argument(
@@ -187,19 +187,6 @@ def _format_catalog_text(cat: dict[str, Any]) -> str:
             )
     else:
         lines.append("  - None mounted.")
-
-    lines.append("")
-    lines.append(f"Configured CLI harnesses ({cat['harness_auth_note']}):")
-    if cat["harnesses"]:
-        for h in cat["harnesses"]:
-            profs = ", ".join(h["profiles"]) if h["profiles"] else "none"
-            lines.append(
-                f"  - {h['name']} (cmd={h['command'] or '?'}, enabled={h['enabled']}, "
-                f"installed={h['installed']}, bwrap={h['bwrap_status']}, "
-                f"profiles=[{profs}], auth={h['auth_status']})"
-            )
-    else:
-        lines.append("  - None configured.")
 
     nc = cat.get("native_cli") or {}
     lines.append("")

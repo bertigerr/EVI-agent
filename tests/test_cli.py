@@ -19,7 +19,7 @@ from unittest.mock import patch
 from evi.model import LLMResponse, ToolCall
 
 from evi_agent.cli import main, run_chat_cli, run_up_service
-from evi_agent.harnesses import AUTH_UNVERIFIED_STATUS
+from evi_agent.native_cli import AUTH_UNVERIFIED_NOTE
 from tests.helpers import ScriptedLLM, init_temp_env, make_tempdir, make_usage
 
 
@@ -68,7 +68,9 @@ class CLITests(unittest.TestCase):
             self.assertTrue(cat["initialized"])
             self.assertEqual(cat["always_on"], ["tool_search"])
             self.assertIn("workspace_edit", cat["query_preview"]["would_reveal"])
-            self.assertTrue(all(h["auth_status"] == AUTH_UNVERIFIED_STATUS for h in cat["harnesses"]))
+            self.assertNotIn("harnesses", cat)
+            self.assertFalse(cat["native_cli"]["enabled"])
+            self.assertEqual(cat["native_cli"]["auth_note"], AUTH_UNVERIFIED_NOTE)
 
             # Verify `python -m evi_agent` CLI entrypoint directly.
             env = {

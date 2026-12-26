@@ -39,7 +39,7 @@ TOOL_SEARCH_SPEC = ToolSpec(
     name="tool_search",
     description=(
         "Search deferred capabilities (workspace file tools, attachments, artifacts, "
-        "opt-in isolated CLI harnesses, host-trusted native CLI sessions, read-only advisor/cross_check, "
+        "host-trusted native CLI sessions, read-only advisor/cross_check, "
         "and approved mounted skills) by concise English keywords. "
         "Matching permitted native tools remain available for all remaining steps of this turn "
         "(until the next user message; no need to re-search already revealed tools). "
@@ -52,7 +52,7 @@ TOOL_SEARCH_SPEC = ToolSpec(
                 "type": "string",
                 "description": (
                     "Specific capability keywords (e.g. 'workspace read', 'edit file', "
-                    "'attachment', 'artifact', 'harness codex', 'native cli omp', "
+                    "'attachment', 'artifact', 'native cli omp', "
                     "'/advisor', '/cross-check', or a skill name)."
                 ),
             },
@@ -292,7 +292,8 @@ class DisclosureRegistry:
                 "unavailable": [],
                 "note": (
                     "Provide specific capability keywords (for example: 'workspace read', "
-                    "'workspace edit', 'glob search', 'attachment', 'artifact', 'harness', or a skill name)."
+                    "'workspace edit', 'glob search', 'attachment', 'artifact', 'native cli', "
+                    "'/advisor', '/cross-check', or a skill name)."
                 ),
             }
 

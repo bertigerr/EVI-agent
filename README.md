@@ -20,9 +20,9 @@ One persistent `KernelRuntime` owns goals, memory, and final decisions (never a 
 3. **Offline attachment and text artifact tools**
    - `attachment_list`, `attachment_read`, `artifact_create` over Core's `evi.skill_io`.
 
-4. **Two distinct CLI delegation paths (no automatic fallback)**
-   - **Core isolated harnesses (`harness_list`, `harness_run` + Core `proc_ctl`)**: unchanged Core `ProcessManager.spawn(...)` path with `bwrap` isolation and `kernel.toml` `[harnesses.*]` / `[profiles.*]`.
-   - **Opt-in host-trusted native CLI sessions (`native_cli_status`, `native_cli_run`, `native_cli_continue`, `native_cli_ctl`)**: real native CLI runners for `codex`, `claude_code`, `pi`, `omp`, and `agy`, configured separately per-`EVI_HOME` in `$EVI_HOME/agent.toml` (disabled by default).
+4. **Opt-in host-trusted native CLI sessions (`native_cli_status`, `native_cli_run`, `native_cli_continue`, `native_cli_ctl`)**
+   - Real native CLI runners for `codex`, `claude_code`, `pi`, `omp`, and `agy`, configured separately per-`EVI_HOME` in `$EVI_HOME/agent.toml` (disabled by default).
+   - Separate from EVI Core's isolated workbench workers (`proc_spawn` / `proc_ctl` over `bwrap`), with no automatic fallback between them.
 
 5. **Deferred read-only advisory tools (`advisor` and `cross_check`)**
    - Searchable via `tool_search` as `advisor`, `adviser`, `/advisor`, `/adviser`, `cross_check`, and `/cross-check`.
@@ -100,7 +100,7 @@ eval "$(evi-agent launcher-env --unset)"
 
 ## Opt-In Host-Trusted Native CLI Sessions (`$EVI_HOME/agent.toml`)
 
-Core's isolated `harness_run` / `proc_ctl` path remains intact and cannot use host network/auth formats under `bwrap`. When you explicitly want EVI to call local userland CLIs (`codex`, `claude_code`, `pi`, `omp`, `agy`) with your local account login:
+Core's isolated `proc_spawn` / `proc_ctl` worker path remains intact for offline `bwrap` workbenches and cannot use host network/auth formats under `bwrap`. When you explicitly want EVI to call local userland CLIs (`codex`, `claude_code`, `pi`, `omp`, `agy`) with your local account login:
 
 1. Copy `examples/agent.example.toml` to `$EVI_HOME/agent.toml` (outside the workspace) and lock permissions:
    ```bash
@@ -134,7 +134,7 @@ This invokes `omp` without a shell using `--model google-ai-ultra/gemini-4-neon 
 ### Host Security Boundaries & Limitations
 
 - **Cwd is NOT a sandbox:** native CLI sessions run directly on the host under your OS user account with network access. The target selects the starting directory; it cannot constrain what a native CLI reads, transmits or persists. Read-only mode selects restrictive CLI flags, not OS isolation. CLI settings, login state and project configuration must be trusted. Keep profiles `access = "read_only"` by default; only opt a profile into `access = "edit"` when you want scoped editing (and never permission-bypass flags).
-- **No automatic fallback:** disabled by default; `harness_run` and `native_cli_run` never fall back to each other.
+- **No automatic fallback:** disabled by default; Core `proc_spawn` and `native_cli_run` never fall back to each other.
 - **Core mount trust boundaries:** EVI-agent refuses any native target overlapping `EVI_HOME`, any sensitive directory (`.creds`, `.ssh`, `.git`, etc.), any Core `bwrap` or `docker` mounted workbench, or any `local` mounted workbench not explicitly listed in Core's `[security].trusted_local_workers`.
 - **Minimal environment, no credential copying:** API key/token/secret environment variables are never inherited. Provider `HOME` (for local CLI login) is passed only when `trusted_account = true`; otherwise a private temporary `HOME` is used for the lifetime of the session. A trusted home can contain paid API credentials. Login and billing cannot be inferred by EVI.
 - **No option or `@file` injection:** all subprocess calls use `shell=False` with validated argv, `--` option termination (stdin for `codex`, a dedicated `--print` argument for `agy`), and neutralization of leading `@` / `-` prompt arguments.
@@ -177,7 +177,7 @@ tool_search(query="native_cli_continue")
 native_cli_continue(session_handle="<returned session_handle>", prompt="Explain the first finding")
 ```
 
-Omit `async_run` to wait synchronously. Continue only after completion and when `resumable` is true. Editing requires both an operator profile with `access = "edit"` and an explicit `mode="edit"` call. For isolation instead of a trusted host session, mount a workbench and configure Core's own `kernel.toml` harness/profile; use `harness_run` and `proc_ctl` rather than native tools.
+Omit `async_run` to wait synchronously. Continue only after completion and when `resumable` is true. Editing requires both an operator profile with `access = "edit"` and an explicit `mode="edit"` call. For isolated offline workbench workers instead of a trusted host session, mount a workbench and configure Core's own `kernel.toml` worker profile; use Core `proc_spawn` and `proc_ctl` rather than native tools.
 
 ## CLI Usage
 

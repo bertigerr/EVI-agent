@@ -3,7 +3,6 @@
 __version__ = "0.1.0"
 
 from evi_agent.disclosure import TOOL_SEARCH_SPEC, DeferredTool, DisclosureRegistry
-from evi_agent.harnesses import HarnessStatus, discover_harnesses
 from evi_agent.native_cli import (
     NativeCLIConfig,
     NativeProfileConfig,
@@ -27,7 +26,6 @@ __all__ = [
     "AgentRuntimeBundle",
     "DeferredTool",
     "DisclosureRegistry",
-    "HarnessStatus",
     "NativeCLIConfig",
     "NativeProfileConfig",
     "NativeSessionManager",
@@ -35,7 +33,6 @@ __all__ = [
     "__version__",
     "build_agent_extensions",
     "default_workspace_path",
-    "discover_harnesses",
     "load_native_config",
     "offline_tool_catalog",
     "open_agent_runtime",

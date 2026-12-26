@@ -15,8 +15,8 @@ from evi.decision import EgressDenied
 from evi.model import LLMResponse, ToolCall
 from evi.sandbox import SandboxViolationError
 
-from evi_agent.harnesses import AUTH_UNVERIFIED_STATUS
 from evi_agent.native_cli import (
+    AUTH_UNVERIFIED_STATUS,
     NativeProfileConfig,
     build_native_argv,
     build_native_env,

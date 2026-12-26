@@ -86,7 +86,7 @@ class ProgressiveDisclosureTests(unittest.TestCase):
             self.assertIn("self_inspect", req0_tools)
             self.assertNotIn("workspace_read", req0_tools)
             self.assertNotIn("workspace_edit", req0_tools)
-            self.assertNotIn("harness_run", req0_tools)
+            self.assertNotIn("native_cli_run", req0_tools)
 
             # Step 1: workspace_read revealed on NEXT request after search.
             req1_tools = _tool_names(llm.requests[1])
@@ -133,7 +133,8 @@ class ProgressiveDisclosureTests(unittest.TestCase):
                 "workspace_list", "workspace_read", "workspace_glob", "workspace_search",
                 "workspace_create", "workspace_edit", "workspace_shell",
                 "attachment_list", "attachment_read", "artifact_create",
-                "harness_list", "harness_run",
+                "native_cli_status", "native_cli_run", "native_cli_continue", "native_cli_ctl",
+                "advisor", "cross_check",
             ):
                 self.assertNotIn(deferred_name, req1_tools)
 

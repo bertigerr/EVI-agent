@@ -22,12 +22,8 @@ from evi_agent.advisory import build_advisory_tools
 from evi_agent.agents_md import build_agents_zone_a_blocks, inspect_agents_context
 from evi_agent.disclosure import DisclosureRegistry, tokenize_query
 from evi_agent.files import build_file_tools
-from evi_agent.harnesses import (
-    AUTH_UNVERIFIED_NOTE,
-    build_harness_tools,
-    discover_harnesses,
-)
 from evi_agent.native_cli import (
+    AUTH_UNVERIFIED_NOTE,
     HOST_RISK_NOTE,
     NativeSessionManager,
     build_native_cli_tools,
@@ -146,7 +142,6 @@ def build_agent_extensions(
     deferred = (
         *build_workspace_tools(workspace_scope),
         *build_file_tools(),
-        *build_harness_tools(),
         *build_native_cli_tools(manager),
         *build_advisory_tools(manager, workspace_scope),
     )
@@ -233,7 +228,7 @@ def offline_tool_catalog(
     owner: str = "service",
     profile: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect always-on tools, deferred native tools, mounted skills, harnesses, and native CLI profiles offline."""
+    """Inspect always-on tools, deferred native tools, mounted skills, and native CLI profiles offline."""
     resolved_home = resolve_evi_home(home, profile=profile if home is None else None)
     ws_root = resolve_workspace(workspace, evi_home=resolved_home, create=False)
     scope = WorkspaceScope(ws_root)
@@ -282,7 +277,6 @@ def offline_tool_catalog(
                 "invoke_via": "skill_run",
             })
 
-    harnesses_rows = [h.to_dict() for h in discover_harnesses(cfg)] if cfg is not None else []
     native_cli_status = (
         native_sessions.inspect_status(cfg, owner=owner)
         if cfg is not None
@@ -314,8 +308,6 @@ def offline_tool_catalog(
         "always_on": ["tool_search"],
         "deferred_tools": deferred_rows,
         "skills": skills_rows,
-        "harnesses": harnesses_rows,
-        "harness_auth_note": AUTH_UNVERIFIED_NOTE,
         "native_cli": native_cli_status,
     }
 
