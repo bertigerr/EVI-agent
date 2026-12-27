@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from evi.model import LLMResponse, ToolCall
 
-from evi_agent.native_cli import parse_cli_output
+from evi_agent.native_cli import MAX_CAPTURE_BYTES, NativeRunOutcome, parse_cli_output, run_native_subprocess
 from evi_agent.runtime import open_agent_runtime
 from tests.helpers import ScriptedLLM, init_temp_env, make_tempdir, make_usage
 
@@ -95,3 +95,51 @@ class NativeIntegrationTests(unittest.TestCase):
                 with self.assertRaises(PermissionError):
                     manager.continue_session(bundle.runtime, session_handle=result["session_handle"], prompt="More")
             self.assertFalse(any((home / "runtime/native_sessions").glob("nsess_*")))
+
+    def test_denial_metadata_without_session_id_is_not_an_answer(self) -> None:
+        raw = json.dumps({"response": "", "denied_actions": [{"action": "command"}]})
+        self.assertEqual(parse_cli_output(raw), ("", ""))
+        self.assertEqual(parse_cli_output('{"answer":42}'), ('{"answer":42}', ""))
+
+    def test_noisy_cli_does_not_get_a_broken_pipe_or_leak_denial_details(self) -> None:
+        with make_tempdir() as tmp:
+            def invoke(script: str) -> NativeRunOutcome:
+                return run_native_subprocess(
+                    argv=[sys.executable, "-c", script], cwd=Path(tmp), env={}, stdin_text=None,
+                    timeout_sec=10, max_output_chars=1000, scrubber_fn=lambda text: text.replace("sensitive", "***"),
+                )
+
+            noisy = invoke(f"import sys; sys.stderr.write('x' * {MAX_CAPTURE_BYTES * 4}); print('done')")
+            self.assertEqual((noisy.status, noisy.output), ("completed", "done"))
+            oversized = invoke(f"import json; print(json.dumps({{'response': 'x' * {MAX_CAPTURE_BYTES}}}))")
+            self.assertEqual((oversized.status, oversized.truncated, oversized.output), ("failed", True, ""))
+            metadata = {"conversation_id": "sid_1234", "response": "", "denied_actions": [{"action": "sensitive"}]}
+            denied = invoke(f"print({json.dumps(metadata)!r})")
+            self.assertEqual(denied.status, "failed")
+            self.assertNotIn("sensitive", denied.error)
+
+    def test_bad_native_result_releases_the_only_async_slot(self) -> None:
+        with make_tempdir() as tmp:
+            home, ws = init_temp_env(Path(tmp))
+            exe = Path(tmp) / "reviewer"
+            exe.write_text(f"#!{sys.executable}\n" """print('{"message":{"role":[],"content":"invalid"}}')\n""")
+            exe.chmod(0o700)
+            cfg = home / "agent.toml"
+            cfg.write_text(
+                '[native_cli]\nenabled = true\nmax_concurrent_jobs = 1\n[native_cli.profiles.review]\n'
+                f'enabled = true\ncli = "omp"\nexecutable = "{exe}"\n'
+            )
+            cfg.chmod(0o600)
+            with open_agent_runtime(home, workspace=ws, llm=ScriptedLLM([]), owner="service") as bundle:
+                manager = bundle.native_sessions
+
+                def dispatch() -> str:
+                    job = manager.run_session(bundle.runtime, profile_name="review", prompt="Hello", async_run=True)
+                    self.assertTrue(manager.wait_job(job["job_id"], timeout=5))
+                    return str(manager.control_job("result", job_id=job["job_id"])["state"])
+
+                self.assertEqual(dispatch(), "FAILED")
+                with patch("evi_agent.native_cli.run_native_subprocess", side_effect=TypeError("unexpected")):
+                    self.assertEqual(dispatch(), "FAILED")
+                exe.write_text(f"#!{sys.executable}\nprint('ok')\n")
+                self.assertEqual(dispatch(), "DONE")
