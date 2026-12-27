@@ -1004,7 +1004,7 @@ def _extract_text_from_json_obj(obj: Any) -> str:
             return val.strip()
     item = obj.get("item")
     if isinstance(item, dict):
-        if item.get("type") not in {None, "agent_message", "message"}:
+        if item.get("type") not in (None, "agent_message", "message"):
             return ""
         if isinstance(item.get("text"), str) and item["text"].strip():
             return item["text"].strip()
@@ -1018,7 +1018,7 @@ def _extract_text_from_json_obj(obj: Any) -> str:
             if parts:
                 return "\n".join(parts)
     msg = obj.get("message")
-    if isinstance(msg, dict) and msg.get("role") in {None, "assistant"}:
+    if isinstance(msg, dict) and msg.get("role") in (None, "assistant"):
         content = msg.get("content")
         if isinstance(content, str) and content.strip():
             return content.strip()
@@ -1027,7 +1027,7 @@ def _extract_text_from_json_obj(obj: Any) -> str:
                 str(block.get("text", "")).strip()
                 for block in content
                 if isinstance(block, dict)
-                and block.get("type", "text") in {"text", "output_text"}
+                and block.get("type", "text") in ("text", "output_text")
                 and isinstance(block.get("text"), str)
                 and block.get("text", "").strip()
             ]
@@ -1059,7 +1059,9 @@ def parse_cli_output(stdout_text: str) -> tuple[str, str]:
                 text = _extract_text_from_json_obj(obj)
                 sid = _extract_session_id_from_json_obj(obj)
                 # Never turn transport metadata or CLI reasoning events into an answer.
-                return (text if "type" in obj or sid else text or raw), sid
+                envelope = "type" in obj or "denied_actions" in obj or isinstance(obj.get("message"), dict)
+                envelope = envelope or isinstance(obj.get("item"), dict)
+                return (text if envelope or sid else text or raw), sid
         except json.JSONDecodeError:
             pass
     # Fall back to JSONL event stream.
@@ -1093,12 +1095,13 @@ def _bounded_read(stream: Any, limit: int, out_box: list[str]) -> None:
     chunks: list[str] = []
     remaining = limit + 1
     try:
-        while remaining > 0:
-            chunk = stream.read(min(8192, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
+        # Drain to EOF even after the capture cap. Closing early can break a
+        # healthy writer's pipe before it emits the answer on the other stream.
+        while chunk := stream.read(8192):
+            if remaining:
+                kept = chunk[:remaining]
+                chunks.append(kept)
+                remaining -= len(kept)
     except OSError:
         pass
     finally:
@@ -1250,6 +1253,12 @@ def run_native_subprocess(
         s = scrubber_fn(val)
         return _RAW_TOKEN_RE.sub("***REDACTED***", s)
 
+    if out_truncated and raw_out.lstrip().startswith("{"):
+        # A partial JSON event stream may contain only progress or internal metadata.
+        return NativeRunOutcome(
+            "failed", exit_code, "", "CLI JSON exceeded the capture limit; final reply unavailable",
+            "", elapsed_ms, truncated=True,
+        )
     parsed_text, found_sid = parse_cli_output(raw_out)
     scrubbed_out = _scrub_text(parsed_text)
     if len(scrubbed_out) > max_output_chars:
@@ -1260,7 +1269,7 @@ def run_native_subprocess(
         scrubbed_err = scrubbed_err[:4000] + "\n[stderr truncated]"
 
     if exit_code == 0 and not scrubbed_out:
-        denied_note = _extract_denied_actions(raw_out)
+        denied_note = _scrub_text(_extract_denied_actions(raw_out))[:1000]
         fail_msg = scrubbed_err or denied_note or "No response from CLI"
         if denied_note and scrubbed_err and denied_note not in scrubbed_err:
             fail_msg = f"{denied_note}; {scrubbed_err}"
@@ -1782,6 +1791,12 @@ class NativeSessionManager:
                     )
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 outcome = NativeRunOutcome("failed", 1, "", scrub(f"{type(exc).__name__}: {exc}")[:1000], "", 0)
+            except Exception as exc:
+                if job is None:
+                    raise
+                # A dead worker must not permanently occupy a RUNNING slot. Avoid
+                # exposing exception payloads when the failure is in the scrubber.
+                outcome = NativeRunOutcome("failed", 1, "", f"Native worker failed: {type(exc).__name__}", "", 0)
             with self._lock:
                 if not existing:
                     session.native_session_id, session.resumable, session.continuation_note = (
