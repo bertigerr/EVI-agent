@@ -6,6 +6,7 @@ import json
 import os
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from evi.model import LLMResponse, ToolCall
 from evi.sandbox import REDACTED, SandboxViolationError
@@ -59,6 +60,87 @@ class WorkspaceTests(unittest.TestCase):
             self.assertFalse((ws / "missing.txt").exists())
             self.assertEqual(script.read_text(encoding="utf-8"), "echo new\n")
             self.assertEqual(script.stat().st_mode & 0o777, 0o750)
+
+    def test_edit_never_retargets_or_ignores_malformed_conflict_guards(self) -> None:
+        with make_tempdir() as tmp:
+            home, ws = init_temp_env(Path(tmp))
+            for name in ("1", "1 "):
+                (ws / name).write_text("aaa", encoding="utf-8")
+            edit = {"path": "1", "old_text": "aaa", "new_text": "changed"}
+            llm = ScriptedLLM([
+                LLMResponse("", (ToolCall("search", "tool_search", {"query": "workspace_edit"}),), make_usage()),
+                LLMResponse("", (
+                    ToolCall("number", "workspace_edit", {**edit, "path": 1}),
+                    ToolCall("slash", "workspace_edit", {**edit, "path": "1/"}),
+                    ToolCall("guard", "workspace_edit", {**edit, "expected_sha256": False}),
+                    ToolCall("overlap", "workspace_edit", {**edit, "old_text": "aa"}),
+                    ToolCall("exact", "workspace_edit", {**edit, "path": "1 "}),
+                ), make_usage()),
+                LLMResponse("done", (), make_usage()),
+            ])
+            with open_agent_runtime(home, workspace=ws, llm=llm) as bundle:
+                bundle.runtime.handle_user_message("Edit selected file")
+                results = {r.call_id: r for msg in llm.requests[-1].messages for r in msg.tool_results}
+                for cid in ("number", "slash", "guard", "overlap"):
+                    self.assertTrue(results[cid].is_error, cid)
+                self.assertIn("Ambiguous", results["overlap"].output)
+                self.assertFalse(results["exact"].is_error)
+            self.assertEqual((ws / "1").read_bytes(), b"aaa")
+            self.assertEqual((ws / "1 ").read_bytes(), b"changed")
+
+    def test_failed_create_does_not_publish_or_unlink_a_concurrent_file(self) -> None:
+        with make_tempdir() as tmp:
+            home, ws = init_temp_env(Path(tmp))
+            target = ws / "result.txt"
+
+            def fail_sync(_fd: int) -> None:
+                self.assertFalse(target.exists())
+                target.write_bytes(b"other writer")
+                raise OSError("disk full")
+
+            with open_agent_runtime(home, workspace=ws, llm=ScriptedLLM([])) as bundle:
+                with patch("os.fsync", side_effect=fail_sync), self.assertRaisesRegex(OSError, "disk full"):
+                    bundle.workspace.create_file(bundle.runtime, target.name, "partial")
+            self.assertEqual(target.read_bytes(), b"other writer")
+            self.assertEqual(list(ws.iterdir()), [target])
+
+    def test_parent_swap_during_edit_cannot_replace_outside_file(self) -> None:
+        with make_tempdir() as tmp:
+            base = Path(tmp)
+            home, ws = init_temp_env(base)
+            parent = ws / "sub"
+            outside = base / "outside"
+            for directory in (parent, outside):
+                directory.mkdir()
+                (directory / "file").write_bytes(b"old")
+
+            def swap(_fd: int) -> None:
+                parent.rename(ws / "moved")
+                parent.symlink_to(outside)
+
+            with open_agent_runtime(home, workspace=ws, llm=ScriptedLLM([])) as bundle:
+                with patch("os.fsync", side_effect=swap), self.assertRaisesRegex(ValueError, "Conflict"):
+                    bundle.workspace.edit_file(bundle.runtime, "sub/file", old_text="old", new_text="new")
+            self.assertEqual((outside / "file").read_bytes(), b"old")
+            self.assertEqual((ws / "moved/file").read_bytes(), b"old")
+            self.assertEqual(list((ws / "moved").iterdir()), [ws / "moved/file"])
+
+    def test_truncation_distinguishes_exact_limits_from_unvisited_files(self) -> None:
+        with make_tempdir() as tmp:
+            home, ws = init_temp_env(Path(tmp))
+            (ws / "a").write_bytes(b"one")
+            with open_agent_runtime(home, workspace=ws, llm=ScriptedLLM([])) as bundle:
+                scope, rt = bundle.workspace, bundle.runtime
+                self.assertFalse(scope.list_dir(rt, max_entries=1)["truncated"])
+                self.assertFalse(scope.search_text(rt, "one", max_matches=1)["truncated"])
+                (ws / "b").write_bytes(b"two")
+                with patch("evi_agent.workspace.MAX_WALK_ENTRIES", 1):
+                    self.assertTrue(scope.glob_files(rt, "*.md")["truncated"])
+                    self.assertTrue(scope.search_text(rt, "two")["truncated"])
+                with patch("evi_agent.workspace.MAX_SEARCH_FILES", 1):
+                    result = scope.search_text(rt, "two")
+                    self.assertTrue(result["truncated"])
+                    self.assertEqual(result["files_scanned"], 1)
 
     def test_workspace_crud_search_glob_conflict_and_no_silent_overwrite(self) -> None:
         with make_tempdir() as tmp:
@@ -216,6 +298,7 @@ class WorkspaceTests(unittest.TestCase):
             (ws / ".env").write_text("SECRET=abc\n", encoding="utf-8")
             (ws / "private.pem").write_text("PEMDATA\n", encoding="utf-8")
             (ws / "link_out.txt").symlink_to(outside)
+            (ws / "alias.txt").hardlink_to(outside)
             (ws / "link_dir").symlink_to(outside_dir)
 
             llm = ScriptedLLM([
@@ -235,6 +318,7 @@ class WorkspaceTests(unittest.TestCase):
                         ToolCall("e_up", "workspace_read", {"path": "../outside.txt"}),
                         ToolCall("e_abs", "workspace_read", {"path": str(outside)}),
                         ToolCall("e_sym", "workspace_read", {"path": "link_out.txt"}),
+                        ToolCall("e_alias", "workspace_read", {"path": "alias.txt"}),
                         ToolCall("e_symd", "workspace_read", {"path": "link_dir/escape.txt"}),
                         ToolCall("e_git", "workspace_read", {"path": ".git/config"}),
                         ToolCall("e_env", "workspace_read", {"path": ".env"}),
@@ -266,7 +350,7 @@ class WorkspaceTests(unittest.TestCase):
                 searched = json.loads(by_id["sr"].output)["matches"]
                 self.assertEqual(searched, [])
 
-                for cid in ("e_up", "e_abs", "e_sym", "e_symd", "e_git", "e_env", "e_pem", "e_creds", "e_home"):
+                for cid in ("e_up", "e_abs", "e_sym", "e_alias", "e_symd", "e_git", "e_env", "e_pem", "e_creds", "e_home"):
                     self.assertTrue(by_id[cid].is_error, f"{cid} should have failed: {by_id[cid].output}")
 
                 self.assertFalse((home / "pwn.txt").exists())

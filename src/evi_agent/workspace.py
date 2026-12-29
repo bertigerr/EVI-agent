@@ -11,9 +11,10 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
-import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -108,18 +109,15 @@ def _validate_rel_parts(rel_path: str, *, allow_empty: bool) -> list[str]:
         raise TypeError("Path must be a string")
     if "\x00" in rel_path or "\\" in rel_path:
         raise SandboxViolationError("Invalid characters in workspace path")
-    cleaned = rel_path.strip()
-    if cleaned in {"", "."}:
+    if rel_path in {"", "."}:
         if allow_empty:
             return []
         raise ValueError("A non-empty relative path is required")
-    if cleaned.startswith("/"):
+    if rel_path.startswith("/"):
         raise SandboxViolationError("Absolute paths are forbidden in workspace tools")
-    parts = [p for p in cleaned.split("/") if p != ""]
-    if not parts:
-        if allow_empty:
-            return []
-        raise ValueError("A non-empty relative path is required")
+    if not allow_empty and (not rel_path.strip() or rel_path.endswith("/")):
+        raise ValueError("A relative file path is required")
+    parts = [p for p in rel_path.split("/") if p]
     for part in parts:
         if part in {".", ".."} or "\x00" in part:
             raise SandboxViolationError("Path traversal is forbidden in workspace tools")
@@ -182,6 +180,28 @@ def _compile_glob(pattern: str) -> re.Pattern[str]:
         raise ValueError(f"Invalid glob pattern: {exc}") from exc
 
 
+@contextmanager
+def _staged_file(parent_fd: int, raw: bytes, mode: int) -> Iterator[str]:
+    """Publish only complete files, and never clean up the destination on failure."""
+    name = f".evi-ws-{secrets.token_hex(16)}"
+    fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent_fd)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(raw)
+            fh.flush()
+            os.fchmod(fh.fileno(), mode)
+            os.fsync(fh.fileno())
+        yield name
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass  # The edit consumed the staged file via rename.
+
+
 @dataclass(frozen=True, slots=True)
 class WorkspaceScope:
     """Validated root directory for standalone offline agent workspace operations."""
@@ -228,12 +248,14 @@ class WorkspaceScope:
                 if not nxt.exists():
                     if not create_parents:
                         raise FileNotFoundError(f"Directory not found: {'/'.join(parts[: idx + 1])}")
-                    nxt.mkdir(mode=0o700, exist_ok=False)
+                    # Create missing directories only through pinned descriptors below.
                 elif not nxt.is_dir():
                     raise ValueError(f"Path component is not a directory: {seg!r}")
             cur = nxt
         parent_res = cur.parent.resolve() if parts else root
         ensure_within_directory(parent_res, root)
+        if parts and parent_res != cur.parent:
+            raise SandboxViolationError("Workspace parent changed to a symlink")
         candidate = parent_res / cur.name if parts else root
         if candidate.is_symlink():
             raise SandboxViolationError("Symlinks are forbidden in workspace access")
@@ -246,13 +268,44 @@ class WorkspaceScope:
                 raise SandboxViolationError("Access to protected directory is forbidden")
         return candidate
 
-    def _read_regular_utf8(self, target: Path, *, max_bytes: int) -> tuple[bytes, str, int]:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(target, flags)
+    @contextmanager
+    def _open_parent(self, target: Path, *, create_parents: bool = False) -> Iterator[int]:
+        """Do not follow a parent swapped for a symlink after path validation."""
+        flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open(self.root.anchor, flags)
+        try:
+            for index, name in enumerate(target.parent.parts[1:], start=1):
+                try:
+                    child = os.open(name, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    if not create_parents or index < len(self.root.parts):
+                        raise
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                    child = os.open(name, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            yield fd
+        finally:
+            os.close(fd)
+
+    def _check_parent(self, target: Path, parent_fd: int) -> None:
+        try:
+            with self._open_parent(target) as current_fd:
+                if os.path.samestat(os.fstat(parent_fd), os.fstat(current_fd)):
+                    return
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        raise ValueError("Conflict: workspace directory changed before write")
+
+    def _read_regular_utf8(self, parent_fd: int, name: str, *, max_bytes: int) -> tuple[bytes, str, int]:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(name, flags, dir_fd=parent_fd)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                raise SandboxViolationError(f"Target is not a regular file: {target.name!r}")
+                raise SandboxViolationError(f"Target is not a regular file: {name!r}")
+            if st.st_nlink != 1:
+                raise SandboxViolationError("Hard-linked files are forbidden in workspace access")
             if st.st_size > max_bytes:
                 raise ValueError(f"File exceeds size limit ({max_bytes} bytes)")
             chunks: list[bytes] = []
@@ -310,9 +363,10 @@ class WorkspaceScope:
             item_rel = f"{prefix}/{item.name}" if prefix else item.name
             if stat.S_ISDIR(st.st_mode):
                 entries.append({"name": item.name, "path": item_rel, "kind": "dir"})
-            elif stat.S_ISREG(st.st_mode):
+            elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
                 entries.append({"name": item.name, "path": item_rel, "kind": "file", "size": int(st.st_size)})
-            if len(entries) >= limit:
+            if len(entries) > limit:
+                entries.pop()
                 truncated = True
                 break
         return {
@@ -333,7 +387,8 @@ class WorkspaceScope:
         target = self._walk_target(rt, parts)
         if not target.exists():
             raise FileNotFoundError(f"File not found: {rel_path!r}")
-        raw, text, _mode = self._read_regular_utf8(target, max_bytes=MAX_WORKSPACE_FILE_BYTES)
+        with self._open_parent(target) as parent_fd:
+            raw, text, _mode = self._read_regular_utf8(parent_fd, target.name, max_bytes=MAX_WORKSPACE_FILE_BYTES)
         sha256 = hashlib.sha256(raw).hexdigest()
         all_lines = text.splitlines()
         total_lines = len(all_lines)
@@ -367,7 +422,8 @@ class WorkspaceScope:
         self,
         rt: KernelRuntime,
         base_parts: Sequence[str],
-    ) -> Iterable[tuple[Path, str]]:
+    ) -> Iterable[tuple[Path, str] | None]:
+        """Yield safe files, then a sentinel only if the traversal budget ran out."""
         root = self._ensure_root_ok(rt)
         excluded = self._excluded_dirs(rt)
         start_dir = self._walk_target(rt, base_parts)
@@ -388,6 +444,7 @@ class WorkspaceScope:
             for item in children:
                 visited += 1
                 if visited > MAX_WALK_ENTRIES:
+                    yield None
                     return
                 if item.is_symlink() or _is_sensitive_rel(Path(item.name)):
                     continue
@@ -405,7 +462,7 @@ class WorkspaceScope:
                     continue
                 if stat.S_ISDIR(st.st_mode):
                     dirs_to_push.append(item)
-                elif stat.S_ISREG(st.st_mode):
+                elif stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
                     yield item, rel.as_posix()
             stack.extend(reversed(dirs_to_push))
 
@@ -423,7 +480,11 @@ class WorkspaceScope:
         prefix = "/".join(parts)
         matches: list[str] = []
         truncated = False
-        for _file_path, full_rel in self._iter_safe_files(rt, parts):
+        for item in self._iter_safe_files(rt, parts):
+            if item is None:
+                truncated = True
+                break
+            _, full_rel = item
             rel_from_base = full_rel[len(prefix) + 1 :] if prefix and full_rel.startswith(prefix + "/") else full_rel
             if matcher.match(rel_from_base) or matcher.match(full_rel):
                 if len(matches) >= limit:
@@ -465,28 +526,33 @@ class WorkspaceScope:
         hits: list[dict[str, Any]] = []
         files_scanned = 0
         truncated = False
-        for file_path, full_rel in self._iter_safe_files(rt, parts):
+        for item in self._iter_safe_files(rt, parts):
+            if item is None:
+                truncated = True
+                break
+            file_path, full_rel = item
             rel_from_base = full_rel[len(prefix) + 1 :] if prefix and full_rel.startswith(prefix + "/") else full_rel
             if not (glob_re.match(rel_from_base) or glob_re.match(full_rel)):
                 continue
-            files_scanned += 1
-            if files_scanned > MAX_SEARCH_FILES:
+            if files_scanned >= MAX_SEARCH_FILES:
                 truncated = True
                 break
+            files_scanned += 1
             try:
-                _raw, text, _mode = self._read_regular_utf8(file_path, max_bytes=MAX_SEARCH_FILE_BYTES)
-            except (OSError, ValueError):
+                with self._open_parent(file_path) as parent_fd:
+                    _raw, text, _mode = self._read_regular_utf8(parent_fd, file_path.name, max_bytes=MAX_SEARCH_FILE_BYTES)
+            except (OSError, ValueError, SandboxViolationError):
                 continue
             for line_no, line_text in enumerate(text.splitlines(), start=1):
                 if pattern.search(line_text):
+                    if len(hits) >= limit:
+                        truncated = True
+                        break
                     hits.append({
                         "path": full_rel,
                         "line": line_no,
                         "text": rt.scrubber.scrub(line_text)[:240],
                     })
-                    if len(hits) >= limit:
-                        truncated = True
-                        break
             if truncated:
                 break
         return {
@@ -514,25 +580,18 @@ class WorkspaceScope:
             raise ValueError(f"Content exceeds {MAX_WORKSPACE_FILE_BYTES} byte limit")
 
         parts = _validate_rel_parts(rel_path, allow_empty=False)
-        target = self._walk_target(rt, parts, create_parents=bool(create_parents))
-        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(target, flags, 0o600)
-        except FileExistsError as exc:
-            raise ValueError(
-                f"File already exists: {'/'.join(parts)!r}; refusing silent overwrite (use workspace_edit)."
-            ) from exc
-        try:
-            with os.fdopen(fd, "wb", closefd=True) as fh:
-                fd = -1
-                fh.write(raw)
-                fh.flush()
-                os.fsync(fh.fileno())
-        except BaseException:
-            if fd >= 0:
-                os.close(fd)
-            target.unlink(missing_ok=True)
-            raise
+        target = self._walk_target(rt, parts, create_parents=create_parents)
+        if target.exists():
+            raise ValueError(f"File already exists: {'/'.join(parts)!r}; refusing silent overwrite (use workspace_edit).")
+        with self._open_parent(target, create_parents=create_parents) as parent_fd:
+            with _staged_file(parent_fd, raw, 0o600) as staged:
+                self._check_parent(target, parent_fd)
+                try:
+                    os.link(staged, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+                except FileExistsError as exc:
+                    raise ValueError(
+                        f"File already exists: {'/'.join(parts)!r}; refusing silent overwrite (use workspace_edit)."
+                    ) from exc
         return {
             "path": "/".join(parts),
             "created": True,
@@ -563,10 +622,16 @@ class WorkspaceScope:
         if not target.exists():
             raise FileNotFoundError(f"File not found: {'/'.join(parts)!r}")
 
-        raw_before, text_before, mode = self._read_regular_utf8(target, max_bytes=MAX_WORKSPACE_FILE_BYTES)
+        if not isinstance(expected_sha256, str):
+            raise TypeError("expected_sha256 must be a string")
+        with self._open_parent(target) as parent_fd:
+            raw_before, text_before, mode = self._read_regular_utf8(
+                parent_fd, target.name, max_bytes=MAX_WORKSPACE_FILE_BYTES
+            )
+            parent_stat = os.fstat(parent_fd)
         sha_before = hashlib.sha256(raw_before).hexdigest()
-        clean_expected = expected_sha256.strip().lower() if isinstance(expected_sha256, str) else ""
-        if clean_expected:
+        clean_expected = expected_sha256.strip().lower()
+        if expected_sha256:
             if not _SHA256_RE.fullmatch(clean_expected):
                 raise ValueError("expected_sha256 must be a 64-character hex SHA-256 digest")
             if clean_expected != sha_before:
@@ -574,45 +639,33 @@ class WorkspaceScope:
                     f"Conflict: file changed on disk (expected_sha256={clean_expected}, current_sha256={sha_before})"
                 )
 
-        occurrences = text_before.count(old_text)
-        if occurrences == 0:
+        first = text_before.find(old_text)
+        if first < 0:
             raise ValueError("Match not found: 'old_text' does not appear in the target file")
-        if occurrences > 1 and not replace_all:
+        if not replace_all and text_before.find(old_text, first + 1) >= 0:
             raise ValueError(
-                f"Ambiguous match: 'old_text' appeared {occurrences} times; "
+                "Ambiguous match: 'old_text' appeared multiple times; "
                 "provide more surrounding context or set replace_all=true"
             )
 
-        count = occurrences if replace_all else 1
+        count = text_before.count(old_text) if replace_all else 1
         growth = len(new_text.encode("utf-8")) - len(old_text.encode("utf-8"))
         if len(raw_before) + count * growth > MAX_WORKSPACE_FILE_BYTES:
             raise ValueError(f"Edited file exceeds {MAX_WORKSPACE_FILE_BYTES} byte limit")
         updated_text = text_before.replace(old_text, new_text, count)
         raw_after = updated_text.encode("utf-8")
 
-        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".evi-ws-edit-", dir=str(target.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(tmp_fd, "wb", closefd=True) as fh:
-                tmp_fd = -1
-                fh.write(raw_after)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp_path, mode)
-            if target.is_symlink():
-                raise SandboxViolationError("Target became a symlink before replace")
-            recheck_raw, _recheck_txt, _ = self._read_regular_utf8(target, max_bytes=MAX_WORKSPACE_FILE_BYTES)
-            recheck_sha = hashlib.sha256(recheck_raw).hexdigest()
-            if recheck_sha != sha_before:
-                raise ValueError(
-                    f"Conflict: file changed concurrently before write (current_sha256={recheck_sha})"
+        with self._open_parent(target) as parent_fd:
+            if not os.path.samestat(parent_stat, os.fstat(parent_fd)):
+                raise ValueError("Conflict: workspace directory changed before write")
+            with _staged_file(parent_fd, raw_after, mode) as staged:
+                recheck_raw, _, recheck_mode = self._read_regular_utf8(
+                    parent_fd, target.name, max_bytes=MAX_WORKSPACE_FILE_BYTES
                 )
-            os.replace(tmp_path, target)
-        except BaseException:
-            if tmp_fd >= 0:
-                os.close(tmp_fd)
-            tmp_path.unlink(missing_ok=True)
-            raise
+                if recheck_raw != raw_before or recheck_mode != mode:
+                    raise ValueError("Conflict: file changed concurrently before write")
+                self._check_parent(target, parent_fd)
+                os.replace(staged, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
 
         return {
             "path": "/".join(parts),
@@ -778,6 +831,12 @@ def build_workspace_tools(scope: WorkspaceScope) -> tuple[DeferredTool, ...]:
             },
         )
 
+    def _str_arg(args: dict[str, Any], key: str, default: str = "") -> str:
+        raw = args.get(key, default)
+        if not isinstance(raw, str):
+            raise TypeError(f"{key!r} must be a string")
+        return raw
+
     def _int_arg(args: dict[str, Any], key: str, default: int) -> int:
         raw = args.get(key, default)
         if isinstance(raw, bool) or not isinstance(raw, int):
@@ -798,7 +857,7 @@ def build_workspace_tools(scope: WorkspaceScope) -> tuple[DeferredTool, ...]:
             keywords=("workspace", "list", "ls", "dir", "directory", "folder", "files", "tree"),
             spec_fn=lambda _rt: list_spec,
             handler=lambda rt, a: json.dumps(
-                scope.list_dir(rt, str(a.get("path") or "."), max_entries=_int_arg(a, "max_entries", 100)),
+                scope.list_dir(rt, _str_arg(a, "path", "."), max_entries=_int_arg(a, "max_entries", 100)),
                 ensure_ascii=False,
             ),
         ),
@@ -811,7 +870,7 @@ def build_workspace_tools(scope: WorkspaceScope) -> tuple[DeferredTool, ...]:
             handler=lambda rt, a: json.dumps(
                 scope.read_file(
                     rt,
-                    str(a.get("path") or ""),
+                    _str_arg(a, "path"),
                     start_line=_int_arg(a, "start_line", 1),
                     max_lines=_int_arg(a, "max_lines", 200),
                 ),
@@ -827,8 +886,8 @@ def build_workspace_tools(scope: WorkspaceScope) -> tuple[DeferredTool, ...]:
             handler=lambda rt, a: json.dumps(
                 scope.glob_files(
                     rt,
-                    str(a.get("pattern") or "**/*"),
-                    rel_path=str(a.get("path") or "."),
+                    _str_arg(a, "pattern", "**/*"),
+                    rel_path=_str_arg(a, "path", "."),
                     max_results=_int_arg(a, "max_results", 100),
                 ),
                 ensure_ascii=False,
@@ -843,9 +902,9 @@ def build_workspace_tools(scope: WorkspaceScope) -> tuple[DeferredTool, ...]:
             handler=lambda rt, a: json.dumps(
                 scope.search_text(
                     rt,
-                    str(a.get("query") or ""),
-                    rel_path=str(a.get("path") or "."),
-                    file_glob=str(a.get("glob") or "**/*"),
+                    _str_arg(a, "query"),
+                    rel_path=_str_arg(a, "path", "."),
+                    file_glob=_str_arg(a, "glob", "**/*"),
                     use_regex=_bool_arg(a, "regex", False),
                     case_sensitive=_bool_arg(a, "case_sensitive", False),
                     max_matches=_int_arg(a, "max_matches", 50),
@@ -862,7 +921,7 @@ def build_workspace_tools(scope: WorkspaceScope) -> tuple[DeferredTool, ...]:
             handler=lambda rt, a: json.dumps(
                 scope.create_file(
                     rt,
-                    str(a.get("path") or ""),
+                    _str_arg(a, "path"),
                     a["content"],
                     create_parents=_bool_arg(a, "create_parents", True),
                 ),
@@ -878,10 +937,10 @@ def build_workspace_tools(scope: WorkspaceScope) -> tuple[DeferredTool, ...]:
             handler=lambda rt, a: json.dumps(
                 scope.edit_file(
                     rt,
-                    str(a.get("path") or ""),
+                    _str_arg(a, "path"),
                     old_text=a["old_text"],
                     new_text=a["new_text"],
-                    expected_sha256=str(a.get("expected_sha256") or ""),
+                    expected_sha256=_str_arg(a, "expected_sha256"),
                     replace_all=_bool_arg(a, "replace_all", False),
                 ),
                 ensure_ascii=False,
@@ -895,7 +954,7 @@ def build_workspace_tools(scope: WorkspaceScope) -> tuple[DeferredTool, ...]:
             spec_fn=_shell_spec,
             permitted_fn=_shell_permitted,
             handler=lambda rt, a: json.dumps(
-                scope.run_shell(rt, str(a.get("cmd") or ""), timeout=_int_arg(a, "timeout", 30)),
+                scope.run_shell(rt, _str_arg(a, "cmd"), timeout=_int_arg(a, "timeout", 30)),
                 ensure_ascii=False,
             ),
         ),
